@@ -6,6 +6,10 @@ Heimlich is a minimalist macOS database client for MongoDB and PostgreSQL. It us
 
 ![The Heimlich window with a MongoDB tab, a filter, a sort, and the document as JSON](docs/screenshot-mongodb.png)
 
+![A MongoDB tab in the free text mode, with the result as document trees](docs/screenshot-mongodb-shell.png)
+
+![The collection information tab with the statistics, the indexes, and the validation rules](docs/screenshot-mongodb-indexes.png)
+
 ## Features
 
 - Save many connections. Start each connection from a MongoDB URI or a PostgreSQL URI.
@@ -13,8 +17,13 @@ Heimlich is a minimalist macOS database client for MongoDB and PostgreSQL. It us
 - Expand a connection to see its databases, schemas, collections, tables, and views.
 - Click a connection to connect and to open a query tab.
 - Run SQL statements on PostgreSQL. Run filter, sort, and limit queries on MongoDB.
+- Write MongoDB shell statements as free text. Read, insert, update, and delete documents. The editor suggests names while you type.
+- See MongoDB documents as a table or as document trees.
+- Select many rows or documents and copy them as a JSON list.
+- Go to a collection or a table by its name with `Cmd+P`.
+- See the statistics, the indexes, and the validation rules of a MongoDB collection. Create, change, hide, and drop an index.
 - Continue to work after a connection loss. Heimlich reconnects automatically.
-- Use keyboard shortcuts for the common actions.
+- Use keyboard shortcuts for the common actions. Change each shortcut on the settings page.
 - Import and export the connection list.
 
 ## Install
@@ -89,7 +98,26 @@ A right-click on a connection shows more commands: Connect or Disconnect, New Qu
 
 ## Queries
 
-Click a row in a result to see the row as JSON. Press `Cmd+C` to copy the selected row as JSON.
+Click a row in a result to see the row as JSON.
+
+### Selection and copy
+
+- Click a row to select it.
+- Hold `Cmd` and click to add a row to the selection or to remove it.
+- Hold `Shift` and click to select all rows between the last clicked row and this row.
+- Press `Cmd+A` to select all rows of the page.
+- Press `Cmd+C` to copy the selection. One row gives a JSON object. Two or more rows give a JSON list.
+- The status bar shows the number of selected rows and a copy button.
+
+The selection works in the table and in the document trees.
+
+### Quick open
+
+- Press `Cmd+P` to open a text field above the window.
+- Type a part of a name. Heimlich shows the collections, tables, and views that match.
+- Type `database.name` to search in one database or one schema, for example `shop.ord`.
+- Use the arrow keys to select a result. Press `Enter` to open it.
+- The list contains the objects of the open connections only.
 
 ### PostgreSQL
 
@@ -102,11 +130,88 @@ Click a row in a result to see the row as JSON. Press `Cmd+C` to copy the select
 
 ### MongoDB
 
-- A MongoDB tab has four fields: `database.collection`, Filter, Sort, and Limit.
+A MongoDB tab has two query modes: the fields mode and the free text mode. Press `Option+Cmd+M` or click the mode button to change the mode. The settings page sets the mode of a new tab.
+
+Click a collection in the tree to open it.
+
+#### Fields mode
+
+- The tab has four fields: `database.collection`, Filter, Sort, and Limit.
 - The Filter field and the Sort field accept MongoDB shell syntax, for example `{ status: "PAID", total: { $gte: 100 } }`.
 - These helpers work: `ObjectId`, `ISODate`, `Date`, `NumberLong`, `NumberInt`, `NumberDecimal`, and `UUID`.
 - The default limit is 50 documents. The arrows in the status bar go to the next page and the previous page.
-- Click a collection in the tree to open it.
+
+#### Free text mode
+
+The tab has a Database field and an editor. Type a statement in MongoDB shell syntax and press `Cmd+Enter`.
+
+```js
+db.orders.find({ status: "PAID", total: { $gte: 100 } }).sort({ total: -1 }).limit(20)
+db.orders.updateMany({ status: "OPEN" }, { $set: { status: "CANCELLED" } })
+db.orders.aggregate([{ $group: { _id: "$status", total: { $sum: "$total" } } }])
+```
+
+- Select text to run only the selection.
+- Put each statement on its own line, or separate statements with `;`. The tab shows the result of the last statement.
+- `use <database>` changes the database. `show dbs` and `show collections` list the names.
+- Press `Cmd+.` to stop a statement.
+- A statement runs immediately. Heimlich does not ask for a confirmation before `deleteMany`, `drop`, or `dropIndex`.
+
+| Group | Methods |
+| --- | --- |
+| Read | `find`, `findOne`, `countDocuments`, `estimatedDocumentCount`, `distinct`, `aggregate` |
+| After `find` | `sort`, `limit`, `skip`, `project`, `count` |
+| Write | `insertOne`, `insertMany`, `updateOne`, `updateMany`, `replaceOne`, `deleteOne`, `deleteMany` |
+| Indexes | `getIndexes`, `createIndex`, `dropIndex` |
+| Collection | `stats`, `drop` |
+| Database | `db.getCollection`, `db.getSiblingDB`, `db.getCollectionNames`, `db.createCollection`, `db.runCommand`, `db.adminCommand`, `db.stats` |
+
+The editor shows suggestions while you type:
+
+- Statements, database names, and collection names.
+- Methods, with their parameters.
+- Field names. Heimlich reads the field names from the first 100 documents of the collection.
+- Query operators such as `$gte`, update operators such as `$set`, and aggregation stages such as `$group`.
+- Value helpers such as `ObjectId` and `ISODate`.
+
+Press `Enter` to accept a suggestion. Press `Esc` to close the list. Press `Ctrl+Space` to show the suggestions again.
+
+#### Table and document trees
+
+- Press `Option+Cmd+T` to change between the table and the document trees. The status bar has a button for each view.
+- Click the arrow of a document or a field to expand it or to collapse it.
+- Hold `Option` and click the arrow to expand or collapse all levels below it.
+- Press `Option+Cmd+]` to expand all documents fully. Press `Option+Cmd+[` to collapse all documents.
+- A right-click on a tree row shows more commands: Expand Recursively, Collapse Recursively, Copy Value, Copy Field Path, and Copy Document as JSON.
+- The settings page sets the view of a new tab.
+
+#### Collection information and indexes
+
+Press `Cmd+I` to open the information tab of the collection in the active tab. A right-click on a collection in the tree shows the same command.
+
+- The tab shows the document count, the average document size, the data size, the storage size, the index count, and the index size.
+- The index table shows the keys, the properties, the size, and the number of uses of each index.
+- "New Index" opens a form for the keys, the name, and the options: unique, sparse, hidden, TTL, and a partial filter.
+- The eye button hides an index from the query planner, or shows it again.
+- The pencil button changes an index. MongoDB can change `hidden` and an existing TTL value directly. For other changes, Heimlich drops the index and creates it again.
+- If the new index is not valid, Heimlich creates the old index again.
+- The bin button drops an index. Heimlich asks for a confirmation first.
+- The Validation part shows the validator document, the level, and the action. "Save Validation" writes them to the collection.
+
+The `_id_` index has no buttons, because MongoDB does not let you change or drop it.
+
+## Settings
+
+Press `Cmd+,` to open the settings tab.
+
+| Setting | Effect |
+| --- | --- |
+| Theme | Use the macOS appearance, the light theme, or the dark theme. |
+| Query mode | A new MongoDB tab starts in the fields mode or in the free text mode. |
+| Result view | A new MongoDB tab shows a table or document trees. |
+| Documents for each page | Heimlich uses this limit when a query gives no limit. The maximum is 1,000. |
+
+Heimlich saves the settings in `settings.json` in the data folder.
 
 ## Connection loss
 
@@ -119,24 +224,46 @@ Click a row in a result to see the row as JSON. Press `Cmd+C` to copy the select
 
 ## Keyboard shortcuts
 
+These are the default shortcuts.
+
 | Keys | Action |
 | --- | --- |
 | `Cmd+N` | New connection |
+| `Cmd+P` | Go to a collection or a table |
+| `Cmd+,` | Open the settings |
+| `Cmd+/` | Show keyboard shortcuts |
+| `Cmd+B` | Show or hide the sidebar |
+| `Cmd+Shift+G` | Change the grouping |
+| `Cmd+Shift+I` | Import connections |
+| `Cmd+Shift+E` | Export connections |
 | `Cmd+T` | New query tab |
 | `Cmd+W` | Close tab |
-| `Cmd+Enter` | Run query |
-| `Cmd+.` | Stop query |
 | `Cmd+}` | Next tab |
 | `Cmd+{` | Previous tab |
 | `Cmd+1` to `Cmd+9` | Go to a tab |
-| `Cmd+B` | Show or hide the sidebar |
-| `Cmd+Shift+G` | Change the grouping |
+| `Cmd+Enter` | Run query |
+| `Cmd+.` | Stop query |
+| `Option+Cmd+M` | Change the MongoDB query mode |
+| `Option+Cmd+T` | Change the result view (table or tree) |
+| `Option+Cmd+]` | Expand all documents |
+| `Option+Cmd+[` | Collapse all documents |
+| `Cmd+C` | Copy the selected rows as JSON |
+| `Cmd+A` | Select all rows |
+| `Cmd+I` | Show the collection information |
 | `Cmd+R` | Refresh the schema |
 | `Cmd+Shift+D` | Disconnect |
-| `Cmd+Shift+I` | Import connections |
-| `Cmd+Shift+E` | Export connections |
-| `Cmd+C` | Copy the selected row as JSON |
-| `Cmd+/` | Show keyboard shortcuts |
+| `Ctrl+Space` | Show suggestions in the MongoDB editor |
+
+### Change a shortcut
+
+1. Press `Cmd+,` and open the "Keyboard Shortcuts" page.
+2. Click "Change" on the row of a command, then press the new keys. `Esc` cancels.
+3. Use the buttons on the row to remove the shortcut or to use the default shortcut again.
+
+- A shortcut needs a minimum of one of these keys: `Cmd`, `Ctrl`, or `Option`.
+- Heimlich shows a message when a different command already uses the keys.
+- "Reset all" gives all commands their default shortcuts.
+- You cannot change `Cmd+1` to `Cmd+9` and `Ctrl+Space`.
 
 ## Import and export
 
@@ -152,7 +279,7 @@ Click a row in a result to see the row as JSON. Press `Cmd+C` to copy the select
 | Debug | `~/Library/Application Support/Heimlich-Dev` | `secrets.json` in the data folder |
 | Release | `~/Library/Application Support/Heimlich` | macOS Keychain |
 
-Set `HEIMLICH_DATA_DIR` to use a different data folder.
+The data folder contains `connections.json` and `settings.json`. Set `HEIMLICH_DATA_DIR` to use a different data folder.
 
 ## Tests
 
@@ -170,7 +297,7 @@ cargo test
 
 Use servers that contain no important data:
 
-- The MongoDB test writes to the database `heimlich_test_driver`.
+- The MongoDB tests write to the databases `heimlich_test_driver` and `heimlich_test_shell`.
 - The PostgreSQL tests create and drop the schema `heimlich_test`.
 - One PostgreSQL test terminates its own server connections.
 
@@ -191,9 +318,11 @@ A script has one command on each line:
 | --- | --- |
 | `shot <name>` | Save `<name>.png` in the output folder. |
 | `click x y`, `dclick x y`, `rclick x y` | Click, double-click, or right-click at a position. |
+| `cmdclick x y`, `shiftclick x y`, `altclick x y` | Click with `Cmd`, `Shift`, or `Option` held. |
+| `clip` | Print the text of the clipboard. |
 | `move x y`, `scroll x y dy` | Move the pointer, or scroll at a position. |
 | `key <keys>` | Press keys, for example `key cmd-n`. |
-| `type <text>` | Type text in the focused field. |
+| `type <text>` | Type text in the focused field, one character at a time. |
 | `wait <ms>` | Wait in real time. Use this for database work. |
 | `advance <ms>` | Move the UI clock. Use this for animations and for the connection check. |
 | `theme dark`, `theme light` | Change the theme. |
@@ -201,7 +330,7 @@ A script has one command on each line:
 | `import <path>`, `export <path>`, `export-passwords <path>` | Run the file step of import or export. |
 | `sh <command>` | Run a shell command. |
 
-The window is 1280 by 800 points. All positions are in points.
+The window is 1280 by 800 points. All positions are in points. The driver saves the clipboard at the start and restores it at the end.
 
 ## Release
 
@@ -218,8 +347,10 @@ The script builds the bundle and writes `dist.noindex/Heimlich-<version>-<arch>.
 
 ## Limits
 
-- Heimlich shows data. It has no grid editor.
-- The MongoDB tab runs `find` queries only. It has no aggregation pipeline.
+- Heimlich has no grid editor. Use SQL statements or the MongoDB free text mode to change data.
+- The free text mode accepts the methods in the table above. It does not run JavaScript, so variables, loops, and functions do not work.
+- A `find` or an `aggregate` statement shows a maximum of 1,000 documents.
+- The SQL editor has no suggestions.
 - Heimlich has no SSH tunnel.
 - A statement with no row count, such as `ROLLBACK` or `CREATE TABLE`, shows "OK, 0 rows affected".
 
