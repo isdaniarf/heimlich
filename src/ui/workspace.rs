@@ -632,7 +632,7 @@ impl Workspace {
     }
 
     fn toggle_result_view(&mut self, _: &ToggleResultView, window: &mut Window, cx: &mut Context<Self>) {
-        self.with_mongo_tab(window, cx, |tab, _, cx| tab.toggle_result_view(cx));
+        self.with_mongo_tab(window, cx, |tab, window, cx| tab.toggle_result_view(window, cx));
     }
 
     fn expand_all(&mut self, _: &ExpandAll, window: &mut Window, cx: &mut Context<Self>) {

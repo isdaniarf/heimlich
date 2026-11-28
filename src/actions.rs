@@ -9,6 +9,7 @@ use gpui_kit::{
 use serde::Deserialize;
 
 pub const QUERY_CONTEXT: &str = "QueryTab";
+pub const TREE_CONTEXT: &str = "DocTree";
 const QUERY_INPUT_CONTEXT: &str = "QueryTab > Input";
 
 actions!(
@@ -25,6 +26,8 @@ actions!(
         CancelQuery,
         CopyRow,
         SelectAllRows,
+        ExtendSelectionUp,
+        ExtendSelectionDown,
         ToggleQueryMode,
         ToggleResultView,
         ExpandAll,
@@ -58,6 +61,7 @@ pub type KeyOverrides = BTreeMap<String, Option<String>>;
 const EVERYWHERE: &[Option<&str>] = &[None];
 const WITH_QUERY_INPUT: &[Option<&str>] = &[None, Some(QUERY_INPUT_CONTEXT)];
 const QUERY_ONLY: &[Option<&str>] = &[Some(QUERY_CONTEXT)];
+const RESULT_ROWS: &[Option<&str>] = &[Some("QueryTab > DataTable"), Some("QueryTab > DocTree")];
 
 pub struct Command {
     pub id: &'static str,
@@ -114,7 +118,7 @@ pub const COMMANDS: &[Command] = &[
     command!(
         "toggle_result_view",
         "Results",
-        "Change the result view (table or tree)",
+        "Change the result view (table, tree, or JSON)",
         &["alt-cmd-t"],
         EVERYWHERE,
         ToggleResultView
@@ -123,6 +127,22 @@ pub const COMMANDS: &[Command] = &[
     command!("collapse_all", "Results", "Collapse all documents", &["alt-cmd-["], EVERYWHERE, CollapseAll),
     command!("copy_rows", "Results", "Copy the selected rows as JSON", &["cmd-c"], QUERY_ONLY, CopyRow),
     command!("select_all_rows", "Results", "Select all rows", &["cmd-a"], QUERY_ONLY, SelectAllRows),
+    command!(
+        "extend_selection_up",
+        "Results",
+        "Extend the selection up",
+        &["shift-up"],
+        RESULT_ROWS,
+        ExtendSelectionUp
+    ),
+    command!(
+        "extend_selection_down",
+        "Results",
+        "Extend the selection down",
+        &["shift-down"],
+        RESULT_ROWS,
+        ExtendSelectionDown
+    ),
     command!(
         "collection_info",
         "Connection",

@@ -7,13 +7,14 @@ use gpui_kit::component::{ActiveTheme as _, Icon, IconName, Sizable as _, h_flex
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::{
     AnyElement, App, ClipboardItem, Context, ElementId, Entity, FocusHandle, Focusable,
-    InteractiveElement as _, IntoElement, Modifiers, MouseButton, MouseDownEvent,
-    ParentElement as _, Render, SharedString, Styled as _, UniformListScrollHandle, Window, div,
-    px, uniform_list,
+    InteractiveElement as _, IntoElement, KeyDownEvent, Modifiers, MouseButton, MouseDownEvent,
+    ParentElement as _, Render, ScrollStrategy, SharedString, Styled as _,
+    UniformListScrollHandle, Window, div, px, uniform_list,
 };
 use mongodb::bson::{Bson, Document};
 
-use crate::ui::result_table::{copy_label, json_list};
+use crate::actions::{ExtendSelectionDown, ExtendSelectionUp, TREE_CONTEXT};
+use crate::ui::result_table::{copy_label, json_list, step_row};
 
 const SEPARATOR: char = '\u{1f}';
 const ROW_HEIGHT: f32 = 24.;
@@ -246,13 +247,66 @@ fn value_text(value: &Bson) -> String {
     }
 }
 
+#[derive(Debug, Default, PartialEq, Eq)]
+struct Selection {
+    selected: BTreeSet<usize>,
+    anchor: Option<usize>,
+    cursor: Option<usize>,
+}
+
+impl Selection {
+    fn only(&mut self, document: usize) {
+        self.selected = BTreeSet::from([document]);
+        self.anchor = Some(document);
+        self.cursor = Some(document);
+    }
+
+    fn range_to(&mut self, document: usize) {
+        let anchor = self.anchor.unwrap_or(document);
+        self.selected = (anchor.min(document)..=anchor.max(document)).collect();
+        self.anchor = Some(anchor);
+        self.cursor = Some(document);
+    }
+
+    fn toggle(&mut self, document: usize) {
+        if !self.selected.remove(&document) {
+            self.selected.insert(document);
+        }
+        self.anchor = Some(document);
+        self.cursor = Some(document);
+    }
+
+    fn click(&mut self, document: usize, modifiers: Modifiers) {
+        if modifiers.shift {
+            self.range_to(document);
+        } else if modifiers.platform {
+            self.toggle(document);
+        } else {
+            self.only(document);
+        }
+    }
+
+    fn step(&mut self, count: usize, down: bool, extend: bool) -> Option<usize> {
+        let start = self.cursor.or(self.anchor);
+        let target = step_row(start, count, down)?;
+        if extend {
+            if self.anchor.is_none() {
+                self.anchor = start;
+            }
+            self.range_to(target);
+        } else {
+            self.only(target);
+        }
+        Some(target)
+    }
+}
+
 pub struct DocTree {
     documents: Vec<Bson>,
     first_number: u64,
     expanded: HashSet<String>,
     rows: Vec<TreeRow>,
-    selected: BTreeSet<usize>,
-    anchor: Option<usize>,
+    selection: Selection,
     menu_row: Option<usize>,
     scroll: UniformListScrollHandle,
     focus_handle: FocusHandle,
@@ -265,8 +319,7 @@ impl DocTree {
             first_number: 1,
             expanded: HashSet::new(),
             rows: Vec::new(),
-            selected: BTreeSet::new(),
-            anchor: None,
+            selection: Selection::default(),
             menu_row: None,
             scroll: UniformListScrollHandle::new(),
             focus_handle: cx.focus_handle(),
@@ -276,9 +329,8 @@ impl DocTree {
     pub fn set_documents(&mut self, documents: Vec<Document>, first_number: u64, cx: &mut Context<Self>) {
         self.documents = documents.into_iter().map(Bson::Document).collect();
         self.first_number = first_number;
-        self.expanded = (0..self.documents.len()).map(|index| index.to_string()).collect();
-        self.selected.clear();
-        self.anchor = None;
+        self.expanded.clear();
+        self.selection = Selection::default();
         self.menu_row = None;
         self.scroll = UniformListScrollHandle::new();
         self.rebuild(cx);
@@ -289,7 +341,19 @@ impl DocTree {
     }
 
     pub fn selected_count(&self) -> usize {
-        self.selected.len()
+        self.selection.selected.len()
+    }
+
+    pub fn all_json(&self) -> Option<String> {
+        if self.documents.is_empty() {
+            return None;
+        }
+        json_list(
+            self.documents
+                .iter()
+                .map(|document| document.clone().into_relaxed_extjson())
+                .collect(),
+        )
     }
 
     fn rebuild(&mut self, cx: &mut Context<Self>) {
@@ -312,30 +376,56 @@ impl DocTree {
     }
 
     pub fn select_all(&mut self, cx: &mut Context<Self>) {
-        self.selected = (0..self.documents.len()).collect();
+        self.selection.selected = (0..self.documents.len()).collect();
         cx.notify();
     }
 
     pub fn clear_selection(&mut self, cx: &mut Context<Self>) {
-        self.selected.clear();
-        self.anchor = None;
+        self.selection = Selection::default();
         cx.notify();
     }
 
-    fn click_document(&mut self, document: usize, modifiers: Modifiers) {
-        if modifiers.shift {
-            let anchor = self.anchor.unwrap_or(document);
-            self.selected = (anchor.min(document)..=anchor.max(document)).collect();
-            self.anchor = Some(anchor);
-        } else if modifiers.platform {
-            if !self.selected.remove(&document) {
-                self.selected.insert(document);
-            }
-            self.anchor = Some(document);
-        } else {
-            self.selected = BTreeSet::from([document]);
-            self.anchor = Some(document);
+    fn root_row(&self, document: usize) -> Option<usize> {
+        self.rows
+            .iter()
+            .position(|row| row.document == document && row.depth == 0)
+    }
+
+    pub fn move_selection(&mut self, down: bool, extend: bool, cx: &mut Context<Self>) {
+        let Some(document) = self.selection.step(self.documents.len(), down, extend) else {
+            return;
+        };
+        if let Some(row_ix) = self.root_row(document) {
+            self.scroll.scroll_to_item(row_ix, ScrollStrategy::Nearest);
         }
+        cx.notify();
+    }
+
+    fn expand_cursor(&mut self, expand: bool, cx: &mut Context<Self>) {
+        let Some(row_ix) = self
+            .selection
+            .cursor
+            .and_then(|document| self.root_row(document))
+        else {
+            return;
+        };
+        if self.rows[row_ix].expanded != expand {
+            self.toggle(row_ix, cx);
+        }
+    }
+
+    fn on_key_down(&mut self, event: &KeyDownEvent, _: &mut Window, cx: &mut Context<Self>) {
+        if event.keystroke.modifiers.modified() {
+            return;
+        }
+        match event.keystroke.key.as_str() {
+            "up" => self.move_selection(false, false, cx),
+            "down" => self.move_selection(true, false, cx),
+            "left" => self.expand_cursor(false, cx),
+            "right" => self.expand_cursor(true, cx),
+            _ => return,
+        }
+        cx.stop_propagation();
     }
 
     fn toggle(&mut self, row_ix: usize, cx: &mut Context<Self>) {
@@ -387,7 +477,7 @@ impl DocTree {
     }
 
     pub fn copy_text(&self) -> Option<String> {
-        let documents: Vec<usize> = self.selected.iter().copied().collect();
+        let documents: Vec<usize> = self.selection.selected.iter().copied().collect();
         self.documents_json(&documents)
     }
 
@@ -397,7 +487,7 @@ impl DocTree {
         };
         self.focus_handle.focus(window, cx);
         let plain = !(event.modifiers.shift || event.modifiers.platform);
-        self.click_document(document, event.modifiers);
+        self.selection.click(document, event.modifiers);
         if plain && event.click_count == 2 {
             self.toggle(row_ix, cx);
         }
@@ -409,9 +499,8 @@ impl DocTree {
             return;
         };
         self.menu_row = Some(row_ix);
-        if !self.selected.contains(&document) {
-            self.selected = BTreeSet::from([document]);
-            self.anchor = Some(document);
+        if !self.selection.selected.contains(&document) {
+            self.selection.only(document);
         }
         cx.notify();
     }
@@ -447,7 +536,7 @@ impl DocTree {
             }
             menu = menu.item(copy("Copy Field Path".into(), field_path(&row.path)));
         }
-        let documents: Vec<usize> = self.selected.iter().copied().collect();
+        let documents: Vec<usize> = self.selection.selected.iter().copied().collect();
         match self.documents_json(&documents) {
             Some(json) => menu.item(copy(copy_label(documents.len(), "Document"), json)),
             None => menu,
@@ -458,7 +547,7 @@ impl DocTree {
         let row = &self.rows[row_ix];
         let theme = cx.theme();
         let muted = theme.muted_foreground;
-        let selected = self.selected.contains(&row.document);
+        let selected = self.selection.selected.contains(&row.document);
         let value_color = match row.kind {
             ValueKind::Container => muted,
             ValueKind::Text => theme.green,
@@ -557,7 +646,15 @@ impl Render for DocTree {
         let view = cx.entity();
         div()
             .id("doc-tree")
+            .key_context(TREE_CONTEXT)
             .track_focus(&self.focus_handle)
+            .on_key_down(cx.listener(Self::on_key_down))
+            .on_action(cx.listener(|this, _: &ExtendSelectionUp, _, cx| {
+                this.move_selection(false, true, cx)
+            }))
+            .on_action(cx.listener(|this, _: &ExtendSelectionDown, _, cx| {
+                this.move_selection(true, true, cx)
+            }))
             .relative()
             .size_full()
             .vertical_scrollbar(&self.scroll)
@@ -688,5 +785,44 @@ mod tests {
         assert!(long.ends_with('…'));
         let date = mongodb::bson::DateTime::from_millis(0);
         assert_eq!(preview(&Bson::DateTime(date)).0, "ISODate(\"1970-01-01T00:00:00Z\")");
+    }
+
+    #[test]
+    fn arrow_keys_move_and_extend_the_selection() {
+        let mut selection = Selection::default();
+        assert_eq!(selection.step(4, true, false), Some(0));
+        assert_eq!(selection.step(4, true, true), Some(1));
+        assert_eq!(selection.step(4, true, true), Some(2));
+        assert_eq!(selection.selected, BTreeSet::from([0, 1, 2]));
+        assert_eq!(selection.step(4, false, true), Some(1));
+        assert_eq!(selection.selected, BTreeSet::from([0, 1]));
+        assert_eq!(selection.step(4, false, true), Some(0));
+        assert_eq!(selection.step(4, false, true), Some(0));
+        assert_eq!(selection.selected, BTreeSet::from([0]));
+        assert_eq!(selection.step(4, true, false), Some(1));
+        assert_eq!(selection.selected, BTreeSet::from([1]));
+        assert_eq!(selection.step(4, false, false), Some(0));
+        assert_eq!(selection.selected, BTreeSet::from([0]));
+        assert_eq!(Selection::default().step(4, false, false), Some(3));
+        assert_eq!(Selection::default().step(0, true, false), None);
+    }
+
+    #[test]
+    fn a_shift_arrow_extends_from_a_clicked_document() {
+        let shift = Modifiers {
+            shift: true,
+            ..Modifiers::default()
+        };
+        let mut selection = Selection::default();
+        selection.click(2, Modifiers::default());
+        assert_eq!(selection.step(5, false, true), Some(1));
+        assert_eq!(selection.selected, BTreeSet::from([1, 2]));
+        assert_eq!(selection.step(5, true, true), Some(2));
+        assert_eq!(selection.step(5, true, true), Some(3));
+        assert_eq!(selection.selected, BTreeSet::from([2, 3]));
+        selection.click(0, shift);
+        assert_eq!(selection.selected, BTreeSet::from([0, 1, 2]));
+        assert_eq!(selection.step(5, true, true), Some(1));
+        assert_eq!(selection.selected, BTreeSet::from([1, 2]));
     }
 }

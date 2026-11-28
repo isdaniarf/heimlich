@@ -14,12 +14,16 @@ use gpui_kit::component::{
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::{
     AnyElement, App, AppContext as _, ClipboardItem, Context, Entity, EventEmitter, FocusHandle,
-    Focusable, InteractiveElement as _, IntoElement, ParentElement as _, Render, SharedString,
-    StatefulInteractiveElement as _, Styled as _, Subscription, Task, Window, div, px,
+    Focusable, InteractiveElement as _, IntoElement, ParentElement as _, Render, ScrollStrategy,
+    SharedString, StatefulInteractiveElement as _, Styled as _, Subscription, Task, Window, div,
+    px,
 };
 use tokio::task::{AbortHandle, JoinError};
 
-use crate::actions::{CancelQuery, CopyRow, QUERY_CONTEXT, RunQuery, SelectAllRows, key_hint};
+use crate::actions::{
+    CancelQuery, CopyRow, ExtendSelectionDown, ExtendSelectionUp, QUERY_CONTEXT, RunQuery,
+    SelectAllRows, key_hint,
+};
 use crate::db::mongo::{MAX_FIND_LIMIT, Page};
 use crate::db::mongo_shell::{Statement, find_fields, find_statement, parse_script};
 use crate::db::postgres::browse_sql;
@@ -110,6 +114,8 @@ pub struct QueryTab {
     mode: Mode,
     table: Entity<TableState<ResultDelegate>>,
     tree: Entity<DocTree>,
+    json: Entity<EditorState>,
+    json_stale: bool,
     view: ResultView,
     detail: Entity<EditorState>,
     detail_visible: bool,
@@ -183,6 +189,12 @@ impl QueryTab {
         subscriptions.push(cx.subscribe_in(&app, window, Self::on_app_event));
         let tree = cx.new(DocTree::new);
         subscriptions.push(cx.observe(&tree, |_, _, cx| cx.notify()));
+        let json = cx.new(|cx| {
+            EditorState::new(window, cx)
+                .language("json")
+                .line_number(true)
+                .soft_wrap(true)
+        });
         let detail = cx.new(|cx| {
             EditorState::new(window, cx)
                 .language("json")
@@ -289,6 +301,8 @@ impl QueryTab {
             mode,
             table,
             tree,
+            json,
+            json_stale: false,
             view: prefs.mongo_result_view,
             detail,
             detail_visible: false,
@@ -499,20 +513,36 @@ impl QueryTab {
         true
     }
 
-    pub fn toggle_result_view(&mut self, cx: &mut Context<Self>) -> bool {
+    pub fn toggle_result_view(&mut self, window: &mut Window, cx: &mut Context<Self>) -> bool {
         if !self.is_mongo() {
             return false;
         }
-        self.view = match self.view {
-            ResultView::Table => ResultView::Tree,
-            ResultView::Tree => ResultView::Table,
-        };
-        cx.notify();
+        self.set_view(self.view.next(), window, cx);
         true
+    }
+
+    fn set_view(&mut self, view: ResultView, window: &mut Window, cx: &mut Context<Self>) {
+        self.view = view;
+        self.sync_json(window, cx);
+        cx.notify();
+    }
+
+    fn sync_json(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.view != ResultView::Json || !self.json_stale {
+            return;
+        }
+        let text = self.tree.read(cx).all_json().unwrap_or_default();
+        self.json
+            .update(cx, |editor, cx| editor.set_value(text, window, cx));
+        self.json_stale = false;
     }
 
     fn shows_tree(&self, cx: &App) -> bool {
         self.is_mongo() && self.view == ResultView::Tree && !self.tree.read(cx).is_empty()
+    }
+
+    fn shows_json(&self, cx: &App) -> bool {
+        self.is_mongo() && self.view == ResultView::Json && !self.tree.read(cx).is_empty()
     }
 
     pub fn expand_all(&mut self, expand: bool, cx: &mut Context<Self>) -> bool {
@@ -731,6 +761,8 @@ impl QueryTab {
                 let first_number = output.offset + 1;
                 self.tree
                     .update(cx, |tree, cx| tree.set_documents(documents, first_number, cx));
+                self.json_stale = true;
+                self.sync_json(window, cx);
                 self.table.update(cx, |table, cx| {
                     table.delegate_mut().set_output(output);
                     table.clear_selection(cx);
@@ -785,6 +817,9 @@ impl QueryTab {
     }
 
     fn selection(&self, cx: &App) -> (usize, Option<String>) {
+        if self.shows_json(cx) {
+            return (0, None);
+        }
         if self.shows_tree(cx) {
             let tree = self.tree.read(cx);
             return (tree.selected_count(), tree.copy_text());
@@ -814,7 +849,28 @@ impl QueryTab {
         self.app.update(cx, |app, cx| app.notice(text, false, cx));
     }
 
+    fn extend_selection(&mut self, down: bool, cx: &mut Context<Self>) {
+        if self.shows_tree(cx) || self.shows_json(cx) || self.table.read(cx).delegate().is_empty() {
+            cx.propagate();
+            return;
+        }
+        self.table.update(cx, |table, cx| {
+            let cursor = table.selected_row();
+            if let Some(row) = table.delegate_mut().extend_marks(cursor, down) {
+                table.set_selected_row(row, cx);
+                table
+                    .vertical_scroll_handle
+                    .scroll_to_item(row, ScrollStrategy::Nearest);
+            }
+        });
+        cx.notify();
+    }
+
     fn select_all_rows(&mut self, cx: &mut Context<Self>) {
+        if self.shows_json(cx) {
+            cx.propagate();
+            return;
+        }
         if self.shows_tree(cx) {
             self.tree.update(cx, |tree, cx| tree.select_all(cx));
         } else if !self.table.read(cx).delegate().is_empty() {
@@ -1102,6 +1158,18 @@ impl QueryTab {
         if self.shows_tree(cx) {
             return div().size_full().child(self.tree.clone()).into_any_element();
         }
+        if self.shows_json(cx) {
+            return div()
+                .size_full()
+                .child(
+                    Editor::new(&self.json)
+                        .appearance(false)
+                        .bordered(false)
+                        .readonly(true)
+                        .size_full(),
+                )
+                .into_any_element();
+        }
         let table = DataTable::new(&self.table)
             .small()
             .stripe(true)
@@ -1227,10 +1295,7 @@ impl QueryTab {
         let tree = self.view == ResultView::Tree;
         let view_hint = self.hint("toggle_result_view", cx);
         let set_view = |view: ResultView| {
-            cx.listener(move |this, _, _, cx| {
-                this.view = view;
-                cx.notify();
-            })
+            cx.listener(move |this, _, window, cx| this.set_view(view, window, cx))
         };
         h_flex()
             .gap_1()
@@ -1239,7 +1304,7 @@ impl QueryTab {
                     .ghost()
                     .xsmall()
                     .icon(Lucide::Table)
-                    .selected(!tree)
+                    .selected(self.view == ResultView::Table)
                     .tooltip(format!("Show the documents as a table{view_hint}"))
                     .on_click(set_view(ResultView::Table)),
             )
@@ -1251,6 +1316,15 @@ impl QueryTab {
                     .selected(tree)
                     .tooltip(format!("Show the documents as trees{view_hint}"))
                     .on_click(set_view(ResultView::Tree)),
+            )
+            .child(
+                Button::new("view-json")
+                    .ghost()
+                    .xsmall()
+                    .icon(Lucide::Braces)
+                    .selected(self.view == ResultView::Json)
+                    .tooltip(format!("Show the documents as JSON{view_hint}"))
+                    .on_click(set_view(ResultView::Json)),
             )
             .when(tree, |this| {
                 this.child(
@@ -1404,6 +1478,12 @@ impl Render for QueryTab {
             .on_action(cx.listener(|this, _: &CancelQuery, _, cx| this.cancel(cx)))
             .on_action(cx.listener(|this, _: &CopyRow, _, cx| this.copy_rows(cx)))
             .on_action(cx.listener(|this, _: &SelectAllRows, _, cx| this.select_all_rows(cx)))
+            .on_action(cx.listener(|this, _: &ExtendSelectionUp, _, cx| {
+                this.extend_selection(false, cx)
+            }))
+            .on_action(cx.listener(|this, _: &ExtendSelectionDown, _, cx| {
+                this.extend_selection(true, cx)
+            }))
             .size_full()
             .children(self.render_banner(&status, cx))
             .child(div().flex_1().min_h_0().child(body))

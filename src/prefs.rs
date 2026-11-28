@@ -75,15 +75,17 @@ pub enum ResultView {
     #[default]
     Table,
     Tree,
+    Json,
 }
 
 impl ResultView {
-    pub const ALL: [ResultView; 2] = [ResultView::Table, ResultView::Tree];
+    pub const ALL: [ResultView; 3] = [ResultView::Table, ResultView::Tree, ResultView::Json];
 
     pub fn key(self) -> &'static str {
         match self {
             ResultView::Table => "table",
             ResultView::Tree => "tree",
+            ResultView::Json => "json",
         }
     }
 
@@ -91,6 +93,15 @@ impl ResultView {
         match self {
             ResultView::Table => "Table",
             ResultView::Tree => "Document trees",
+            ResultView::Json => "JSON",
+        }
+    }
+
+    pub fn next(self) -> Self {
+        match self {
+            ResultView::Table => ResultView::Tree,
+            ResultView::Tree => ResultView::Json,
+            ResultView::Json => ResultView::Table,
         }
     }
 
@@ -140,6 +151,19 @@ mod tests {
         assert_eq!(prefs.mongo_result_view, ResultView::Table);
         assert_eq!(prefs.find_limit, DEFAULT_FIND_LIMIT);
         assert!(prefs.keybindings.is_empty());
+    }
+
+    #[test]
+    fn reads_each_result_view_and_changes_to_the_next_view() {
+        for view in ResultView::ALL {
+            let text = format!(r#"{{ "mongo_result_view": "{}" }}"#, view.key());
+            let prefs: Preferences = serde_json::from_str(&text).unwrap();
+            assert_eq!(prefs.mongo_result_view, view);
+            assert_eq!(ResultView::from_key(view.key()), Some(view));
+        }
+        assert_eq!(ResultView::Table.next(), ResultView::Tree);
+        assert_eq!(ResultView::Tree.next(), ResultView::Json);
+        assert_eq!(ResultView::Json.next(), ResultView::Table);
     }
 
     #[test]

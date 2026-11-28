@@ -67,6 +67,16 @@ pub fn json_list(values: Vec<serde_json::Value>) -> Option<String> {
     serde_json::to_string_pretty(&serde_json::Value::Array(values)).ok()
 }
 
+pub fn step_row(current: Option<usize>, count: usize, down: bool) -> Option<usize> {
+    let last = count.checked_sub(1)?;
+    Some(match current {
+        None if down => 0,
+        None => last,
+        Some(row) if down => (row + 1).min(last),
+        Some(row) => row.saturating_sub(1).min(last),
+    })
+}
+
 pub fn copy_label(count: usize, noun: &str) -> String {
     if count > 1 {
         format!("Copy {count} {noun}s as JSON List")
@@ -156,6 +166,16 @@ impl ResultDelegate {
             row.marked = range.contains(&index);
         }
         self.anchor = Some(anchor);
+    }
+
+    pub fn extend_marks(&mut self, cursor: Option<usize>, down: bool) -> Option<usize> {
+        let start = cursor.or(self.anchor);
+        let target = step_row(start, self.rows.len(), down)?;
+        if self.anchor.is_none() {
+            self.anchor = start;
+        }
+        self.mark_range(target);
+        Some(target)
     }
 
     pub fn click_row(&mut self, row_ix: usize, modifiers: Modifiers) {
@@ -415,6 +435,37 @@ mod tests {
         assert_eq!(delegate.marked_rows(), [1, 2, 3]);
         delegate.click_row(4, modifiers(false, true));
         assert_eq!(delegate.marked_rows(), [3, 4]);
+    }
+
+    #[test]
+    fn shift_arrows_extend_and_shrink_the_marks() {
+        let mut delegate = delegate();
+        delegate.click_row(2, modifiers(false, false));
+        assert_eq!(delegate.extend_marks(Some(2), true), Some(3));
+        assert_eq!(delegate.extend_marks(Some(3), true), Some(4));
+        assert_eq!(delegate.marked_rows(), [2, 3, 4]);
+        assert_eq!(delegate.extend_marks(Some(4), true), Some(4));
+        assert_eq!(delegate.marked_rows(), [2, 3, 4]);
+        assert_eq!(delegate.extend_marks(Some(4), false), Some(3));
+        assert_eq!(delegate.marked_rows(), [2, 3]);
+        assert_eq!(delegate.extend_marks(Some(3), false), Some(2));
+        assert_eq!(delegate.extend_marks(Some(2), false), Some(1));
+        assert_eq!(delegate.marked_rows(), [1, 2]);
+    }
+
+    #[test]
+    fn a_shift_arrow_with_no_anchor_starts_at_the_cursor_or_at_the_end() {
+        let mut delegate = delegate();
+        assert_eq!(delegate.extend_marks(None, true), Some(0));
+        assert_eq!(delegate.marked_rows(), [0]);
+        delegate.clear_marks();
+        assert_eq!(delegate.extend_marks(None, false), Some(4));
+        assert_eq!(delegate.marked_rows(), [4]);
+        delegate.mark_only(1);
+        delegate.anchor = None;
+        assert_eq!(delegate.extend_marks(Some(1), true), Some(2));
+        assert_eq!(delegate.marked_rows(), [1, 2]);
+        assert_eq!(ResultDelegate::default().extend_marks(None, true), None);
     }
 
     #[test]
