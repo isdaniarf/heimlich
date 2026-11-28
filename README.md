@@ -17,7 +17,24 @@ Heimlich is a minimalist macOS database client for MongoDB and PostgreSQL. It us
 - Use keyboard shortcuts for the common actions.
 - Import and export the connection list.
 
+## Install
+
+Install the app with Homebrew:
+
+```sh
+brew tap isdaniarf/tap
+brew install --cask heimlich
+```
+
+- The app needs an Apple silicon Mac and macOS 13 or later.
+- Homebrew can ask you to trust the tap. Run `brew trust isdaniarf/tap` if it does.
+- The app has an ad hoc signature and no notarization. The cask removes the macOS quarantine flag, so Gatekeeper does not block the app.
+- Run `brew upgrade --cask heimlich` to update the app. macOS can ask for Keychain permission again after an update.
+- Run `brew uninstall --zap --cask heimlich` to remove the app and its data folder. The passwords stay in the macOS Keychain.
+
 ## Requirements
+
+These requirements apply when you build the app from the source.
 
 - macOS. Development used macOS on Apple silicon.
 - A recent stable Rust toolchain. Development used Rust 1.98.
@@ -35,10 +52,10 @@ Build the app bundle and open it:
 
 ```sh
 ./scripts/bundle.sh
-open target/release/Heimlich.app
+open dist.noindex/Heimlich.app
 ```
 
-The script gives the bundle an ad hoc signature. macOS can ask for Keychain permission again after each new build.
+The script gives the bundle an ad hoc signature. macOS can ask for Keychain permission again after each new build. The folder name ends in `.noindex`, so Spotlight does not show the build as a second Heimlich app.
 
 ## Connections
 
@@ -185,6 +202,19 @@ A script has one command on each line:
 | `sh <command>` | Run a shell command. |
 
 The window is 1280 by 800 points. All positions are in points.
+
+## Release
+
+Make the archive for a release:
+
+```sh
+./scripts/release.sh
+```
+
+The script builds the bundle and writes `dist.noindex/Heimlich-<version>-<arch>.zip`. It also prints the SHA-256 of the archive.
+
+1. Attach the archive to a GitHub release with the tag `v<version>`.
+2. Set the version and the SHA-256 in `Casks/heimlich.rb` in `isdaniarf/homebrew-tap`.
 
 ## Limits
 
