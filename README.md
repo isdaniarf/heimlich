@@ -190,3 +190,7 @@ The window is 1280 by 800 points. All positions are in points.
 - The MongoDB tab runs `find` queries only. It has no aggregation pipeline.
 - Heimlich has no SSH tunnel.
 - A statement with no row count, such as `ROLLBACK` or `CREATE TABLE`, shows "OK, 0 rows affected".
+
+## License
+
+Heimlich uses the MIT License. See [LICENSE](LICENSE).
