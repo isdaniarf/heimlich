@@ -5,9 +5,9 @@ root="$(cd "$(dirname "$0")/.." && pwd)"
 cd "$root"
 
 version="$(sed -n 's/^version = "\(.*\)"/\1/p' Cargo.toml | head -1)"
-app="$root/target/release/Heimlich.app"
+app="$root/dist.noindex/Heimlich.app"
 
-cargo build --release
+RUSTFLAGS="${RUSTFLAGS:-} --remap-path-prefix=$HOME=~" cargo build --release
 
 rm -rf "$app"
 mkdir -p "$app/Contents/MacOS" "$app/Contents/Resources"
@@ -23,7 +23,7 @@ cat > "$app/Contents/Info.plist" <<PLIST
     <key>CFBundleDisplayName</key>
     <string>Heimlich</string>
     <key>CFBundleIdentifier</key>
-    <string>app.heimlich.Heimlich</string>
+    <string>dev.fithrantyo.heimlich</string>
     <key>CFBundleExecutable</key>
     <string>Heimlich</string>
     <key>CFBundlePackageType</key>
