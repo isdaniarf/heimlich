@@ -20,6 +20,8 @@ Heimlich is a minimalist macOS database client for MongoDB and PostgreSQL. It us
 - Write MongoDB shell statements as free text. Read, insert, update, and delete documents. The editor suggests names while you type.
 - See MongoDB documents as a table, as document trees, or as JSON.
 - Select many rows or documents and copy them as a JSON list.
+- Select text in a result with the pointer and copy it.
+- Copy the name of a sidebar element with `Cmd+C`.
 - Go to a collection or a table by its name with `Cmd+P`.
 - See the statistics, the indexes, and the validation rules of a MongoDB collection. Create, change, hide, and drop an index.
 - Continue to work after a connection loss. Heimlich reconnects automatically.
@@ -78,7 +80,15 @@ mongodb+srv://app@cluster0.example.net/shop
 postgres://app@db.example.internal:5432/shop?sslmode=require
 ```
 
-A right-click on a connection shows more commands: Connect or Disconnect, New Query Tab, Refresh Schema, Edit, Duplicate, and Delete.
+A right-click on a connection shows more commands: Connect or Disconnect, New Query Tab, Refresh Schema, Copy Name, Edit, Duplicate, and Delete.
+
+### Copy a name from the sidebar
+
+Click a row in the sidebar, then press `Cmd+C`. Heimlich copies the name on the row and shows a message.
+
+- You can copy the name of a connection, a database, a schema, a collection, a table, or a view.
+- A click on a collection or a table also opens it. `Cmd+C` copies the name until you click or type in a different place.
+- A right-click on a row also has the Copy Name command.
 
 ### PostgreSQL `sslmode`
 
@@ -111,6 +121,17 @@ Click a row in a result to see the row as JSON.
 - The status bar shows the number of selected rows and a copy button.
 
 The selection works in the table and in the document trees. In the JSON view, select text and press `Cmd+C`.
+
+### Text selection
+
+You can select text in the table and in the document trees.
+
+- Drag the pointer on the text to select a part of it. A selection can include many cells or many rows.
+- Double-click a word to select the word.
+- Triple-click to select the full text of a cell or of a tree row.
+- Press `Cmd+C` to copy the selected text. The text of each cell or each tree row goes on its own line.
+- If no text is selected, `Cmd+C` copies the selected rows as JSON.
+- A click, an arrow key, or a new query removes the text selection.
 
 ### Quick open
 
@@ -152,8 +173,11 @@ db.orders.updateMany({ status: "OPEN" }, { $set: { status: "CANCELLED" } })
 db.orders.aggregate([{ $group: { _id: "$status", total: { $sum: "$total" } } }])
 ```
 
-- Select text to run only the selection.
-- Put each statement on its own line, or separate statements with `;`. The tab shows the result of the last statement.
+- Put each statement on its own line, or separate statements with `;`.
+- `Cmd+Enter` runs one statement: the statement at the cursor. You do not select the statement first.
+- If the cursor is between two statements, Heimlich runs the statement before the cursor.
+- Select text to run only the selection. If the selection has two or more statements, the tab shows the result of the last statement.
+- The page arrows in the status bar show more documents of the statement that ran last.
 - `use <database>` changes the database. `show dbs` and `show collections` list the names.
 - Press `Cmd+.` to stop a statement.
 - A statement runs immediately. Heimlich does not ask for a confirmation before `deleteMany`, `drop`, or `dropIndex`.
@@ -190,6 +214,7 @@ Document trees:
 - Press `↑` or `↓` to select the previous document or the next document.
 - Press `→` to expand the selected document. Press `←` to collapse it.
 - Click the arrow of a document or a field to expand it or to collapse it.
+- Double-click the empty part of a row to expand it or to collapse it. A double-click on text selects a word.
 - Hold `Option` and click the arrow to expand or collapse all levels below it.
 - Press `Option+Cmd+]` to expand all documents fully. Press `Option+Cmd+[` to collapse all documents.
 - A right-click on a tree row shows more commands: Expand Recursively, Collapse Recursively, Copy Value, Copy Field Path, and Copy Document as JSON.
@@ -263,6 +288,7 @@ These are the default shortcuts.
 | `Option+Cmd+]` | Expand all documents |
 | `Option+Cmd+[` | Collapse all documents |
 | `Cmd+C` | Copy the selected rows as JSON |
+| `Cmd+C` | Copy the selected text, or the name of the selected sidebar element |
 | `Cmd+A` | Select all rows |
 | `Shift+↑` | Extend the selection up |
 | `Shift+↓` | Extend the selection down |
@@ -280,7 +306,7 @@ These are the default shortcuts.
 - A shortcut needs a minimum of one of these keys: `Cmd`, `Ctrl`, or `Option`.
 - Heimlich shows a message when a different command already uses the keys.
 - "Reset all" gives all commands their default shortcuts.
-- You cannot change `Cmd+1` to `Cmd+9` and `Ctrl+Space`.
+- You cannot change `Cmd+1` to `Cmd+9`, `Ctrl+Space`, and the `Cmd+C` shortcut of the text selection and the sidebar.
 
 ## Import and export
 
@@ -334,7 +360,8 @@ A script has one command on each line:
 | Command | Effect |
 | --- | --- |
 | `shot <name>` | Save `<name>.png` in the output folder. |
-| `click x y`, `dclick x y`, `rclick x y` | Click, double-click, or right-click at a position. |
+| `click x y`, `dclick x y`, `tclick x y`, `rclick x y` | Click, double-click, triple-click, or right-click at a position. |
+| `drag x1 y1 x2 y2` | Press the left button at the first position, move to the second position, and release the button. |
 | `cmdclick x y`, `shiftclick x y`, `altclick x y` | Click with `Cmd`, `Shift`, or `Option` held. |
 | `clip` | Print the text of the clipboard. |
 | `move x y`, `scroll x y dy` | Move the pointer, or scroll at a position. |
@@ -368,6 +395,8 @@ The script builds the bundle and writes `dist.noindex/Heimlich-<version>-<arch>.
 - The free text mode accepts the methods in the table above. It does not run JavaScript, so variables, loops, and functions do not work.
 - A `find` or an `aggregate` statement shows a maximum of 1,000 documents.
 - The SQL editor has no suggestions.
+- The SQL editor runs all statements when no text is selected. Only the MongoDB free text mode runs the statement at the cursor.
+- A table cell shows the first 240 characters of a long value, and a tree row shows the first 200 characters. The Copy Value command of a tree row copies the full value.
 - Heimlich has no SSH tunnel.
 - A statement with no row count, such as `ROLLBACK` or `CREATE TABLE`, shows "OK, 0 rows affected".
 
