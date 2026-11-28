@@ -25,6 +25,7 @@ actions!(
         RunQuery,
         CancelQuery,
         CopyRow,
+        CopySidebarName,
         SelectAllRows,
         ExtendSelectionUp,
         ExtendSelectionDown,
@@ -158,6 +159,7 @@ pub const COMMANDS: &[Command] = &[
 pub const FIXED_SHORTCUTS: &[(&str, &str)] = &[
     ("cmd-1", "Go to tab 1 (to 9)"),
     ("ctrl-space", "Show suggestions in the MongoDB editor"),
+    ("cmd-c", "Copy the name of the selected sidebar element"),
 ];
 
 impl Command {
@@ -262,6 +264,7 @@ pub fn apply_keymap(overrides: &KeyOverrides, cx: &mut App) {
         KeyBinding::new("alt-cmd-h", HideOthers, None),
         KeyBinding::new("cmd-q", Quit, None),
         KeyBinding::new("ctrl-space", ShowCompletions, Some("Input")),
+        KeyBinding::new("cmd-c", CopySidebarName, None),
     ]);
     for (index, keys) in TAB_KEYS.iter().enumerate() {
         bindings.push(KeyBinding::new(keys, SelectTab(index), None));

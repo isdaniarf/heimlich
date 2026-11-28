@@ -4,11 +4,12 @@ use std::ops::Range;
 use gpui_kit::component::menu::{ContextMenuExt as _, PopupMenu, PopupMenuItem};
 use gpui_kit::component::scroll::ScrollableElement as _;
 use gpui_kit::component::{ActiveTheme as _, Icon, IconName, Sizable as _, h_flex};
+use gpui_kit::base::{GlobalState, SelectableText, TextSelection};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::{
     AnyElement, App, ClipboardItem, Context, ElementId, Entity, FocusHandle, Focusable,
-    InteractiveElement as _, IntoElement, KeyDownEvent, Modifiers, MouseButton, MouseDownEvent,
-    ParentElement as _, Render, ScrollStrategy, SharedString, Styled as _,
+    HighlightStyle, InteractiveElement as _, IntoElement, KeyDownEvent, Modifiers, MouseButton,
+    MouseDownEvent, ParentElement as _, Render, ScrollStrategy, SharedString, Styled as _,
     UniformListScrollHandle, Window, div, px, uniform_list,
 };
 use mongodb::bson::{Bson, Document};
@@ -117,6 +118,16 @@ fn document_summary(document: &Document) -> String {
 
 fn child_path(parent: &str, key: &str) -> String {
     format!("{parent}{SEPARATOR}{key}")
+}
+
+fn row_text(row: &TreeRow) -> (String, usize) {
+    let key = if row.depth == 0 {
+        format!("#{} ", row.key)
+    } else {
+        format!("{}: ", row.key)
+    };
+    let value_start = key.len();
+    (key + &row.value, value_start)
 }
 
 fn has_children(value: &Bson) -> bool {
@@ -414,13 +425,18 @@ impl DocTree {
         }
     }
 
-    fn on_key_down(&mut self, event: &KeyDownEvent, _: &mut Window, cx: &mut Context<Self>) {
+    fn move_with_keys(&mut self, down: bool, extend: bool, window: &mut Window, cx: &mut Context<Self>) {
+        TextSelection::clear(window, cx);
+        self.move_selection(down, extend, cx);
+    }
+
+    fn on_key_down(&mut self, event: &KeyDownEvent, window: &mut Window, cx: &mut Context<Self>) {
         if event.keystroke.modifiers.modified() {
             return;
         }
         match event.keystroke.key.as_str() {
-            "up" => self.move_selection(false, false, cx),
-            "down" => self.move_selection(true, false, cx),
+            "up" => self.move_with_keys(false, false, window, cx),
+            "down" => self.move_with_keys(true, false, window, cx),
             "left" => self.expand_cursor(false, cx),
             "right" => self.expand_cursor(true, cx),
             _ => return,
@@ -487,8 +503,12 @@ impl DocTree {
         };
         self.focus_handle.focus(window, cx);
         let plain = !(event.modifiers.shift || event.modifiers.platform);
+        if !plain {
+            GlobalState::suppress_text_selection(cx);
+        }
         self.selection.click(document, event.modifiers);
-        if plain && event.click_count == 2 {
+        let on_text = TextSelection::is_selectable_at(event.position, window, cx);
+        if plain && event.click_count == 2 && !on_text {
             self.toggle(row_ix, cx);
         }
         cx.notify();
@@ -556,6 +576,15 @@ impl DocTree {
             ValueKind::Special => theme.yellow,
         };
         let key_color = if row.depth == 0 { muted } else { theme.foreground };
+        let (text, value_start) = row_text(row);
+        let color = |color| HighlightStyle {
+            color: Some(color),
+            ..Default::default()
+        };
+        let highlights = [
+            (0..value_start, color(key_color)),
+            (value_start..text.len(), color(value_color)),
+        ];
         let chevron = div()
             .id(("doc-chevron", row_ix))
             .w(px(INDENT))
@@ -614,22 +643,13 @@ impl DocTree {
             )
             .child(chevron)
             .child(
-                div()
-                    .flex_shrink_0()
-                    .text_color(key_color)
-                    .child(if row.depth == 0 {
-                        SharedString::from(format!("#{}", row.key))
-                    } else {
-                        SharedString::from(format!("{}:", row.key))
-                    }),
-            )
-            .child(
-                div()
-                    .flex_1()
-                    .min_w_0()
-                    .truncate()
-                    .text_color(value_color)
-                    .child(row.value.clone()),
+                h_flex().flex_1().min_w_0().overflow_hidden().child(
+                    div().flex_shrink_0().whitespace_nowrap().child(
+                        SelectableText::new("text", text)
+                            .document_order(row_ix as u64)
+                            .highlights(highlights),
+                    ),
+                ),
             )
             .into_any_element()
     }
@@ -649,11 +669,11 @@ impl Render for DocTree {
             .key_context(TREE_CONTEXT)
             .track_focus(&self.focus_handle)
             .on_key_down(cx.listener(Self::on_key_down))
-            .on_action(cx.listener(|this, _: &ExtendSelectionUp, _, cx| {
-                this.move_selection(false, true, cx)
+            .on_action(cx.listener(|this, _: &ExtendSelectionUp, window, cx| {
+                this.move_with_keys(false, true, window, cx)
             }))
-            .on_action(cx.listener(|this, _: &ExtendSelectionDown, _, cx| {
-                this.move_selection(true, true, cx)
+            .on_action(cx.listener(|this, _: &ExtendSelectionDown, window, cx| {
+                this.move_with_keys(true, true, window, cx)
             }))
             .relative()
             .size_full()
@@ -785,6 +805,15 @@ mod tests {
         assert!(long.ends_with('…'));
         let date = mongodb::bson::DateTime::from_millis(0);
         assert_eq!(preview(&Bson::DateTime(date)).0, "ISODate(\"1970-01-01T00:00:00Z\")");
+    }
+
+    #[test]
+    fn a_row_is_one_text_with_the_key_before_the_value() {
+        let rows = flatten(&documents(), 1, &HashSet::from(["0".to_string()]));
+        let texts: Vec<(String, usize)> = rows.iter().map(row_text).collect();
+        assert_eq!(texts[0], ("#1 _id: 7 · 5 fields".to_string(), 3));
+        assert_eq!(texts[2], ("status: \"PAID\"".to_string(), 8));
+        assert_eq!(&texts[2].0[texts[2].1..], "\"PAID\"");
     }
 
     #[test]

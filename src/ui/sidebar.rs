@@ -9,8 +9,9 @@ use gpui_kit::component::tree::{TreeEntry, TreeEvent, TreeItem, TreeState, tree}
 use gpui_kit::component::{ActiveTheme as _, Icon, IconName, Sizable as _, h_flex, v_flex};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::{
-    AppContext as _, Context, Entity, EventEmitter, IntoElement, ParentElement as _, Render,
-    SharedString, Styled as _, Subscription, Window, div, px,
+    AppContext as _, ClipboardItem, Context, Entity, EventEmitter, FocusHandle,
+    InteractiveElement as _, IntoElement, ParentElement as _, Render, SharedString, Styled as _,
+    Subscription, Window, div, px,
 };
 
 use crate::actions::key_hint;
@@ -64,6 +65,8 @@ pub struct Sidebar {
     expanded: HashSet<SharedString>,
     collapsed_groups: HashSet<SharedString>,
     open_connections: HashSet<String>,
+    focus_handle: FocusHandle,
+    copy_armed: bool,
     _subscriptions: Vec<Subscription>,
 }
 
@@ -98,6 +101,8 @@ impl Sidebar {
             expanded: HashSet::new(),
             collapsed_groups: HashSet::new(),
             open_connections: HashSet::new(),
+            focus_handle: cx.focus_handle(),
+            copy_armed: false,
             _subscriptions: subscriptions,
         };
         this.rebuild(cx);
@@ -125,6 +130,18 @@ impl Sidebar {
             } => Some((conn_id.clone(), namespace.clone(), name.clone())),
             _ => None,
         }
+    }
+
+    pub fn disarm_copy(&mut self) {
+        self.copy_armed = false;
+    }
+
+    pub fn name_to_copy(&self, window: &Window, cx: &gpui_kit::App) -> Option<SharedString> {
+        if !(self.copy_armed || self.focus_handle.contains_focused(window, cx)) {
+            return None;
+        }
+        let item = self.tree.read(cx).selected_item()?;
+        Some(item.label.clone())
     }
 
     fn on_app_event(&mut self, _: Entity<AppState>, event: &AppEvent, cx: &mut Context<Self>) {
@@ -261,6 +278,7 @@ impl Sidebar {
     }
 
     fn on_row_click(&mut self, node: &Node, cx: &mut Context<Self>) {
+        self.copy_armed = true;
         match node {
             Node::Connection(conn_id) => cx.emit(SidebarEvent::OpenConnection(conn_id.clone())),
             Node::Object {
@@ -366,6 +384,12 @@ impl Sidebar {
                 app.update(cx, |app, cx| action(app, &conn_id, cx));
             })
         };
+        let copy_name = {
+            let label = entry.item().label.clone();
+            PopupMenuItem::new("Copy Name").on_click(move |_, _, cx| {
+                cx.write_to_clipboard(ClipboardItem::new_string(label.to_string()));
+            })
+        };
         match self.nodes.get(&entry.item().id) {
             Some(Node::Connection(conn_id)) => {
                 let status = self.app.read(cx).status(conn_id);
@@ -388,6 +412,7 @@ impl Sidebar {
                 .item(act("Refresh Schema", conn_id, |app, id, cx| {
                     app.refresh_namespaces(id, cx)
                 }))
+                .item(copy_name)
                 .separator()
                 .item(item("Edit…", SidebarEvent::Edit(conn_id.clone())))
                 .item(duplicate)
@@ -398,7 +423,8 @@ impl Sidebar {
                 .item(item("New Query Tab", SidebarEvent::NewQueryTab(conn_id.clone())))
                 .item(act("Refresh Schema", conn_id, |app, id, cx| {
                     app.refresh_namespaces(id, cx)
-                })),
+                }))
+                .item(copy_name),
             Some(Node::Object {
                 conn_id,
                 namespace,
@@ -428,6 +454,7 @@ impl Sidebar {
                         },
                     ))
                 })
+                .item(copy_name)
             }
             _ => menu,
         }
@@ -535,6 +562,7 @@ impl Render for Sidebar {
         };
 
         v_flex()
+            .track_focus(&self.focus_handle)
             .size_full()
             .bg(cx.theme().sidebar)
             .text_color(cx.theme().sidebar_foreground)

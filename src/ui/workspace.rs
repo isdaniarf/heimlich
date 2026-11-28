@@ -15,17 +15,17 @@ use gpui_kit::component::{
 };
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::{
-    Action, Anchor, AnyElement, AnyView, AnyWindowHandle, App, AppContext as _, Context, Entity,
-    FocusHandle, Focusable, InteractiveElement as _, IntoElement, ParentElement as _,
+    Action, Anchor, AnyElement, AnyView, AnyWindowHandle, App, AppContext as _, ClipboardItem,
+    Context, Entity, FocusHandle, Focusable, InteractiveElement as _, IntoElement, ParentElement as _,
     PathPromptOptions, Render, SharedString, StatefulInteractiveElement as _, Styled as _,
     Subscription, WeakEntity, Window, div, px,
 };
 
 use crate::actions::{
-    self, COMMANDS, CancelQuery, CloseTab, CollapseAll, DisconnectConnection, ExpandAll,
-    ExportConnections, ExportConnectionsWithPasswords, FIXED_SHORTCUTS, Hide, HideOthers,
-    ImportConnections, Minimize, NewConnection, NewQueryTab, NextTab, OpenSettings, PreviousTab,
-    QuickOpen as QuickOpenAction, Quit, RefreshConnection, RunQuery, SelectTab,
+    self, COMMANDS, CancelQuery, CloseTab, CollapseAll, CopySidebarName, DisconnectConnection,
+    ExpandAll, ExportConnections, ExportConnectionsWithPasswords, FIXED_SHORTCUTS, Hide,
+    HideOthers, ImportConnections, Minimize, NewConnection, NewQueryTab, NextTab, OpenSettings,
+    PreviousTab, QuickOpen as QuickOpenAction, Quit, RefreshConnection, RunQuery, SelectTab,
     ShowCollectionInfo, ShowShortcuts, ToggleGrouping, ToggleQueryMode, ToggleResultView,
     ToggleSidebar, first_keys, key_hint, parse_keys, sections,
 };
@@ -217,6 +217,19 @@ impl Workspace {
         cx.on_action(|_: &Quit, cx| cx.quit());
         cx.on_action(|_: &Hide, cx| cx.hide());
         cx.on_action(|_: &HideOthers, cx| cx.hide_other_apps());
+    }
+
+    fn disarm_sidebar_copy(&mut self, cx: &mut Context<Self>) {
+        self.sidebar.update(cx, |sidebar, _| sidebar.disarm_copy());
+    }
+
+    fn copy_sidebar_name(&mut self, _: &CopySidebarName, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(name) = self.sidebar.read(cx).name_to_copy(window, cx) else {
+            cx.propagate();
+            return;
+        };
+        cx.write_to_clipboard(ClipboardItem::new_string(name.to_string()));
+        self.notify_user(format!("Copied “{name}”."), false, window, cx);
     }
 
     fn notify_user(&self, text: impl Into<SharedString>, error: bool, window: &mut Window, cx: &mut App) {
@@ -1016,6 +1029,9 @@ impl Render for Workspace {
         v_flex()
             .id("workspace")
             .track_focus(&self.focus_handle)
+            .capture_any_mouse_down(cx.listener(|this, _, _, cx| this.disarm_sidebar_copy(cx)))
+            .capture_key_down(cx.listener(|this, _, _, cx| this.disarm_sidebar_copy(cx)))
+            .on_action(cx.listener(Self::copy_sidebar_name))
             .size_full()
             .bg(cx.theme().background)
             .text_color(cx.theme().foreground)

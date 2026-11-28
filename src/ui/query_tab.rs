@@ -3,6 +3,8 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use gpui_kit::assets::IconName as Lucide;
+use gpui_kit::base::TextSelection;
+use gpui_kit::base::actions::{SelectDown, SelectUp};
 use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::component::input::{Editor, EditorState, Input, InputEvent, InputState};
 use gpui_kit::component::resizable::{h_resizable, resizable_panel, v_resizable};
@@ -25,7 +27,9 @@ use crate::actions::{
     SelectAllRows, key_hint,
 };
 use crate::db::mongo::{MAX_FIND_LIMIT, Page};
-use crate::db::mongo_shell::{Statement, find_fields, find_statement, parse_script};
+use crate::db::mongo_shell::{
+    Statement, find_fields, find_statement, parse_script, parse_statement, statement_at, statements_at,
+};
 use crate::db::postgres::browse_sql;
 use crate::db::shell_json::parse_document;
 use crate::db::{self, DbError, FindRequest, QueryOutput, Session};
@@ -57,6 +61,7 @@ struct MongoInputs {
     shell: Entity<EditorState>,
     query_mode: MongoQueryMode,
     generated: String,
+    ran_shell: Option<String>,
     skip: u64,
     page_size: u64,
     pageable: bool,
@@ -71,6 +76,7 @@ enum Request {
     Sql(String),
     Find(FindRequest),
     Shell {
+        text: String,
         statements: Vec<Statement>,
         database: String,
         page: Page,
@@ -284,6 +290,7 @@ impl QueryTab {
                     shell,
                     query_mode: prefs.mongo_query_mode,
                     generated: shell_text,
+                    ran_shell: None,
                     skip: 0,
                     page_size: prefs.find_limit as u64,
                     pageable: false,
@@ -421,11 +428,18 @@ impl QueryTab {
             MongoQueryMode::Fields => split_namespace(&inputs.namespace.read(cx).value())
                 .map(|(database, collection)| (database.to_string(), collection.to_string())),
             MongoQueryMode::Shell => {
-                let statements = parse_script(&inputs.shell.read(cx).value()).ok()?;
+                let editor = inputs.shell.read(cx);
+                let (texts, at_cursor) = statements_at(&editor.value(), editor.cursor());
                 let mut database = inputs.database.read(cx).value().trim().to_string();
                 let mut found = None;
-                for statement in &statements {
-                    if let Statement::Use(name) = statement {
+                for (index, text) in texts.iter().enumerate() {
+                    if index > at_cursor && found.is_some() {
+                        break;
+                    }
+                    let Ok(statement) = parse_statement(text) else {
+                        continue;
+                    };
+                    if let Statement::Use(name) = &statement {
                         database = name.clone();
                     }
                     if let Some((other, collection)) = statement.target() {
@@ -457,6 +471,7 @@ impl QueryTab {
         let Mode::Mongo(inputs) = &mut self.mode else {
             return false;
         };
+        inputs.ran_shell = None;
         match inputs.query_mode {
             MongoQueryMode::Fields => {
                 let current = inputs.shell.read(cx).value().to_string();
@@ -597,15 +612,21 @@ impl QueryTab {
                     }))
                 }
                 MongoQueryMode::Shell => {
-                    let editor = inputs.shell.read(cx);
-                    let selected = editor.selected_value();
-                    let text = if selected.trim().is_empty() {
-                        editor.value()
-                    } else {
-                        selected
+                    let text = match &inputs.ran_shell {
+                        Some(text) => text.clone(),
+                        None => {
+                            let editor = inputs.shell.read(cx);
+                            let selected = editor.selected_value();
+                            if selected.trim().is_empty() {
+                                statement_at(&editor.value(), editor.cursor()).unwrap_or_default()
+                            } else {
+                                selected.to_string()
+                            }
+                        }
                     };
                     Ok(Request::Shell {
                         statements: parse_script(&text)?,
+                        text,
                         database: inputs.database.read(cx).value().trim().to_string(),
                         page: Page {
                             skip: inputs.skip,
@@ -631,6 +652,7 @@ impl QueryTab {
     pub fn run(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if let Mode::Mongo(inputs) = &mut self.mode {
             inputs.skip = 0;
+            inputs.ran_shell = None;
         }
         self.execute(window, cx);
     }
@@ -650,6 +672,7 @@ impl QueryTab {
         if self.is_running() {
             return;
         }
+        TextSelection::clear(window, cx);
         let request = match self.build_request(cx) {
             Ok(request) => request,
             Err(message) => {
@@ -665,13 +688,18 @@ impl QueryTab {
         if let Mode::Mongo(inputs) = &mut self.mode {
             match &request {
                 Request::Find(find) => {
+                    inputs.ran_shell = None;
                     inputs.page_size = find.limit as u64;
                     inputs.pageable = true;
                     self.title = find.collection.clone().into();
                 }
                 Request::Shell {
-                    statements, page, ..
+                    text,
+                    statements,
+                    page,
+                    ..
                 } => {
+                    inputs.ran_shell = Some(text.clone());
                     inputs.page_size = page.limit as u64;
                     inputs.pageable = statements
                         .last()
@@ -699,6 +727,7 @@ impl QueryTab {
                     statements,
                     database,
                     page,
+                    ..
                 } => run_shell(&worker, statements, database, page).await,
             }
         });
@@ -833,6 +862,15 @@ impl QueryTab {
         (rows.len(), delegate.rows_json(&rows))
     }
 
+    fn copy_text_or_rows(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let text = TextSelection::selected_text(window, cx);
+        if text.is_empty() {
+            self.copy_rows(cx);
+        } else {
+            cx.write_to_clipboard(ClipboardItem::new_string(text));
+        }
+    }
+
     fn copy_rows(&mut self, cx: &mut Context<Self>) {
         let (count, json) = self.selection(cx);
         let Some(json) = json else {
@@ -849,11 +887,12 @@ impl QueryTab {
         self.app.update(cx, |app, cx| app.notice(text, false, cx));
     }
 
-    fn extend_selection(&mut self, down: bool, cx: &mut Context<Self>) {
+    fn extend_selection(&mut self, down: bool, window: &mut Window, cx: &mut Context<Self>) {
         if self.shows_tree(cx) || self.shows_json(cx) || self.table.read(cx).delegate().is_empty() {
             cx.propagate();
             return;
         }
+        TextSelection::clear(window, cx);
         self.table.update(cx, |table, cx| {
             let cursor = table.selected_row();
             if let Some(row) = table.delegate_mut().extend_marks(cursor, down) {
@@ -866,11 +905,12 @@ impl QueryTab {
         cx.notify();
     }
 
-    fn select_all_rows(&mut self, cx: &mut Context<Self>) {
+    fn select_all_rows(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if self.shows_json(cx) {
             cx.propagate();
             return;
         }
+        TextSelection::clear(window, cx);
         if self.shows_tree(cx) {
             self.tree.update(cx, |tree, cx| tree.select_all(cx));
         } else if !self.table.read(cx).delegate().is_empty() {
@@ -1038,14 +1078,14 @@ impl QueryTab {
 
     fn render_query(&self, cx: &mut Context<Self>) -> AnyElement {
         let muted = cx.theme().muted_foreground;
-        let hint = move || {
+        let hint = move |text: &'static str| {
             div()
                 .flex_1()
                 .min_w_0()
                 .truncate()
                 .text_xs()
                 .text_color(muted)
-                .child("Select text to run only the selection.")
+                .child(text)
         };
         let editor_panel = |bar: gpui_kit::Div, editor: &Entity<EditorState>| {
             v_flex()
@@ -1062,7 +1102,11 @@ impl QueryTab {
                 .into_any_element()
         };
         match &self.mode {
-            Mode::Sql { editor } => editor_panel(self.render_editor_bar(cx).child(hint()), editor),
+            Mode::Sql { editor } => editor_panel(
+                self.render_editor_bar(cx)
+                    .child(hint("Select text to run only the selection.")),
+                editor,
+            ),
             Mode::Mongo(inputs) => match inputs.query_mode {
                 MongoQueryMode::Fields => h_flex()
                     .w_full()
@@ -1090,7 +1134,9 @@ impl QueryTab {
                                 .w(px(220.))
                                 .child(Self::render_field("Database", &inputs.database, cx)),
                         )
-                        .child(hint())
+                        .child(hint(
+                            "Run starts the statement at the cursor. Select text to run only the selection.",
+                        ))
                         .child(self.render_mode_buttons(inputs.query_mode, cx)),
                     &inputs.shell,
                 ),
@@ -1476,13 +1522,23 @@ impl Render for QueryTab {
             .track_focus(&self.focus_handle)
             .on_action(cx.listener(|this, _: &RunQuery, window, cx| this.run(window, cx)))
             .on_action(cx.listener(|this, _: &CancelQuery, _, cx| this.cancel(cx)))
-            .on_action(cx.listener(|this, _: &CopyRow, _, cx| this.copy_rows(cx)))
-            .on_action(cx.listener(|this, _: &SelectAllRows, _, cx| this.select_all_rows(cx)))
-            .on_action(cx.listener(|this, _: &ExtendSelectionUp, _, cx| {
-                this.extend_selection(false, cx)
+            .capture_action(cx.listener(|_, _: &SelectUp, window, cx| {
+                TextSelection::clear(window, cx)
             }))
-            .on_action(cx.listener(|this, _: &ExtendSelectionDown, _, cx| {
-                this.extend_selection(true, cx)
+            .capture_action(cx.listener(|_, _: &SelectDown, window, cx| {
+                TextSelection::clear(window, cx)
+            }))
+            .on_action(cx.listener(|this, _: &CopyRow, window, cx| {
+                this.copy_text_or_rows(window, cx)
+            }))
+            .on_action(cx.listener(|this, _: &SelectAllRows, window, cx| {
+                this.select_all_rows(window, cx)
+            }))
+            .on_action(cx.listener(|this, _: &ExtendSelectionUp, window, cx| {
+                this.extend_selection(false, window, cx)
+            }))
+            .on_action(cx.listener(|this, _: &ExtendSelectionDown, window, cx| {
+                this.extend_selection(true, window, cx)
             }))
             .size_full()
             .children(self.render_banner(&status, cx))

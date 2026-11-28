@@ -222,17 +222,18 @@ pub fn starts_statement(chars: &[char], index: usize) -> bool {
     rest.starts_with("db.") || rest.starts_with("db[") || rest.starts_with("use ") || rest.starts_with("show ")
 }
 
-pub fn split_statements(text: &str) -> Vec<String> {
+fn split_spans(text: &str) -> Vec<(usize, String)> {
     let chars: Vec<char> = text.chars().collect();
     let mut statements = Vec::new();
     let mut current = String::new();
+    let mut start: Option<usize> = None;
     let mut depth = 0usize;
     let mut previous: Option<char> = None;
     let mut index = 0;
-    let mut flush = |current: &mut String| {
+    let mut flush = |current: &mut String, start: &mut Option<usize>| {
         let statement = current.trim();
-        if !statement.is_empty() {
-            statements.push(statement.to_string());
+        if let Some(start) = start.take().filter(|_| !statement.is_empty()) {
+            statements.push((start, statement.to_string()));
         }
         current.clear();
     };
@@ -242,6 +243,7 @@ pub fn split_statements(text: &str) -> Vec<String> {
             if is_comment(&chars, index) {
                 current.push(' ');
             } else {
+                start.get_or_insert(index);
                 current.extend(&chars[index..end]);
                 previous = Some('"');
             }
@@ -254,7 +256,7 @@ pub fn split_statements(text: &str) -> Vec<String> {
             _ => {}
         }
         if depth == 0 && c == ';' {
-            flush(&mut current);
+            flush(&mut current, &mut start);
             previous = None;
             index += 1;
             continue;
@@ -265,7 +267,7 @@ pub fn split_statements(text: &str) -> Vec<String> {
                 next += 1;
             }
             if next < chars.len() && starts_statement(&chars, next) {
-                flush(&mut current);
+                flush(&mut current, &mut start);
                 previous = None;
                 index = next;
                 continue;
@@ -273,12 +275,39 @@ pub fn split_statements(text: &str) -> Vec<String> {
         }
         current.push(c);
         if !c.is_whitespace() {
+            start.get_or_insert(index);
             previous = Some(c);
         }
         index += 1;
     }
-    flush(&mut current);
+    flush(&mut current, &mut start);
     statements
+}
+
+pub fn split_statements(text: &str) -> Vec<String> {
+    split_spans(text)
+        .into_iter()
+        .map(|(_, statement)| statement)
+        .collect()
+}
+
+pub fn statements_at(text: &str, cursor: usize) -> (Vec<String>, usize) {
+    let position = text
+        .char_indices()
+        .take_while(|(offset, _)| *offset < cursor)
+        .count();
+    let spans = split_spans(text);
+    let index = spans
+        .iter()
+        .rposition(|(start, _)| *start <= position)
+        .unwrap_or(0);
+    let statements = spans.into_iter().map(|(_, statement)| statement).collect();
+    (statements, index)
+}
+
+pub fn statement_at(text: &str, cursor: usize) -> Option<String> {
+    let (mut statements, index) = statements_at(text, cursor);
+    (index < statements.len()).then(|| statements.swap_remove(index))
 }
 
 fn matching_close(chars: &[char], open: usize) -> Result<usize, String> {
@@ -873,6 +902,35 @@ mod tests {
         assert!(parse_statement("use a b").is_err());
         assert_eq!(parse_statement("show dbs").unwrap(), Statement::ShowDatabases);
         assert_eq!(parse_statement("show collections").unwrap(), Statement::ShowCollections);
+    }
+
+    #[test]
+    fn finds_the_statement_at_the_cursor() {
+        let script = "db.a.find({})\n\ndb.b.find({ x: 1 })\n  .limit(5)\n// note\ndb.c.drop(); db.d.find()";
+        let second = "db.b.find({ x: 1 })\n  .limit(5)";
+        let at = |cursor| statement_at(script, cursor).unwrap();
+        assert_eq!(at(0), "db.a.find({})");
+        assert_eq!(at(13), "db.a.find({})");
+        assert_eq!(at(14), "db.a.find({})");
+        assert_eq!(at(15), second);
+        assert_eq!(at(40), second);
+        assert_eq!(at(50), second);
+        assert_eq!(at(60), "db.c.drop()");
+        assert_eq!(at(67), "db.c.drop()");
+        assert_eq!(at(68), "db.d.find()");
+        assert_eq!(at(script.len()), "db.d.find()");
+        assert_eq!(at(1_000), "db.d.find()");
+        assert_eq!(statements_at(script, 40), (split_statements(script), 1));
+        assert_eq!(statement_at("\n\n  db.a.find()", 0).unwrap(), "db.a.find()");
+        assert_eq!(statement_at("", 0), None);
+        assert_eq!(statement_at("// only a comment", 3), None);
+    }
+
+    #[test]
+    fn counts_the_cursor_in_bytes() {
+        let script = "db.a.find({ n: \"é\" })\ndb.b.find()";
+        assert_eq!(statement_at(script, 22).unwrap(), "db.a.find({ n: \"é\" })");
+        assert_eq!(statement_at(script, 23).unwrap(), "db.b.find()");
     }
 
     #[test]

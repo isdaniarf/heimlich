@@ -19,6 +19,7 @@ use tokio::task::JoinHandle;
 mod fake_postgres;
 
 const POLL_INTERVAL: Duration = Duration::from_millis(15);
+const DRAG_STEPS: usize = 4;
 
 struct Driver {
     cx: VisualTestAppContext,
@@ -90,6 +91,35 @@ impl Driver {
         }
     }
 
+    fn drag(&mut self, from: Point<Pixels>, to: Point<Pixels>) {
+        let modifiers = Modifiers::default();
+        self.move_to(from);
+        self.event(PlatformInput::MouseDown(MouseDownEvent {
+            button: MouseButton::Left,
+            position: from,
+            modifiers,
+            click_count: 1,
+            first_mouse: false,
+        }));
+        for step in 1..=DRAG_STEPS {
+            let part = step as f32 / DRAG_STEPS as f32;
+            self.event(PlatformInput::MouseMove(MouseMoveEvent {
+                position: point(
+                    from.x + (to.x - from.x) * part,
+                    from.y + (to.y - from.y) * part,
+                ),
+                modifiers,
+                pressed_button: Some(MouseButton::Left),
+            }));
+        }
+        self.event(PlatformInput::MouseUp(MouseUpEvent {
+            button: MouseButton::Left,
+            position: to,
+            modifiers,
+            click_count: 1,
+        }));
+    }
+
     fn clipboard_text(&mut self) -> Option<String> {
         self.cx.update(|cx| cx.read_from_clipboard().and_then(|item| item.text()))
     }
@@ -130,10 +160,12 @@ impl Driver {
             "move" => self.move_to(position()),
             "click" => self.click(position(), MouseButton::Left, 1),
             "dclick" => self.click(position(), MouseButton::Left, 2),
+            "tclick" => self.click(position(), MouseButton::Left, 3),
             "rclick" => self.click(position(), MouseButton::Right, 1),
             "cmdclick" => self.click_with(position(), MouseButton::Left, 1, Modifiers::command()),
             "shiftclick" => self.click_with(position(), MouseButton::Left, 1, Modifiers::shift()),
             "altclick" => self.click_with(position(), MouseButton::Left, 1, Modifiers::alt()),
+            "drag" => self.drag(position(), point(px(numbers[2]), px(numbers[3]))),
             "clip" => match self.clipboard_text() {
                 Some(text) => println!("clip:\n{text}"),
                 None => println!("clip: no text"),

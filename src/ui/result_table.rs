@@ -1,5 +1,6 @@
 use std::cmp::Ordering;
 
+use gpui_kit::base::{GlobalState, SelectableText};
 use gpui_kit::component::ActiveTheme as _;
 use gpui_kit::component::menu::{PopupMenu, PopupMenuItem};
 use gpui_kit::component::table::{Column, ColumnSort, TableDelegate, TableState};
@@ -311,6 +312,9 @@ impl TableDelegate for ResultDelegate {
                 MouseButton::Left,
                 cx.listener(move |table, event: &MouseDownEvent, _, cx| {
                     let plain = !(event.modifiers.shift || event.modifiers.platform);
+                    if !plain {
+                        GlobalState::suppress_text_selection(cx);
+                    }
                     let delegate = table.delegate_mut();
                     delegate.click_row(row_ix, event.modifiers);
                     let primary = if delegate.is_marked(row_ix) {
@@ -344,18 +348,24 @@ impl TableDelegate for ResultDelegate {
             .get(row_ix)
             .and_then(|row| row.cells.get(col_ix))
             .and_then(|cell| cell.as_ref());
+        let text = match cell {
+            Some(cell) => cell.shown().clone(),
+            None => SharedString::new_static("NULL"),
+        };
+        let order = row_ix * self.columns.len() + col_ix;
         div()
             .w_full()
+            .flex()
             .overflow_hidden()
-            .whitespace_nowrap()
-            .text_ellipsis()
             .when(cell.is_none(), |this| {
                 this.text_color(cx.theme().muted_foreground.opacity(0.7))
             })
-            .child(match cell {
-                Some(cell) => cell.shown().clone(),
-                None => SharedString::new_static("NULL"),
-            })
+            .child(
+                div()
+                    .flex_shrink_0()
+                    .whitespace_nowrap()
+                    .child(SelectableText::new(("cell", order), text).document_order(order as u64)),
+            )
     }
 
     fn cell_label(&self, row_ix: usize, col_ix: usize, _: &App) -> Option<SharedString> {
