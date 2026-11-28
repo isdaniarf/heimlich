@@ -9,9 +9,11 @@ use anyhow::{Context as _, Result, anyhow, bail};
 use serde::{Deserialize, Serialize};
 
 use crate::model::{ConnectionConfig, ConnectionDraft, DbKind, GroupBy, with_password};
+use crate::prefs::Preferences;
 
 const STORE_FILE: &str = "connections.json";
 const SECRETS_FILE: &str = "secrets.json";
+const PREFERENCES_FILE: &str = "settings.json";
 const KEYCHAIN_SERVICE: &str = "Heimlich";
 const EXPORT_FORMAT: &str = "heimlich.connections";
 const ITEM_NOT_FOUND: i32 = -25300;
@@ -146,6 +148,25 @@ impl Store {
     pub fn save(&self, data: &StoreData) -> Result<()> {
         fs::create_dir_all(&self.dir)?;
         write_private(&self.dir.join(STORE_FILE), &serde_json::to_string_pretty(data)?)
+    }
+
+    pub fn load_preferences(&self) -> Result<Preferences> {
+        let path = self.dir.join(PREFERENCES_FILE);
+        match fs::read_to_string(&path) {
+            Ok(text) => serde_json::from_str::<Preferences>(&text)
+                .map(Preferences::normalized)
+                .with_context(|| format!("{} is not a valid settings file.", path.display())),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(Preferences::default()),
+            Err(error) => Err(error).with_context(|| format!("Cannot read {}.", path.display())),
+        }
+    }
+
+    pub fn save_preferences(&self, preferences: &Preferences) -> Result<()> {
+        fs::create_dir_all(&self.dir)?;
+        write_private(
+            &self.dir.join(PREFERENCES_FILE),
+            &serde_json::to_string_pretty(preferences)?,
+        )
     }
 
     pub fn password(&self, id: &str) -> Result<Option<String>> {

@@ -30,9 +30,13 @@ fn main() {
             let (window, workspace) = gpui_kit::open_window(options, cx, |window, cx| {
                 let workspace = cx.new(|cx| Workspace::new(store, window, cx));
                 workspace.focus_handle(cx).focus(window, cx);
+                workspace.update(cx, |workspace, cx| workspace.sync_theme(window, cx));
                 window
-                    .observe_window_appearance(|window, cx| {
-                        Theme::sync_system_appearance(Some(window), cx);
+                    .observe_window_appearance({
+                        let workspace = workspace.clone();
+                        move |window, cx| {
+                            workspace.update(cx, |workspace, cx| workspace.sync_theme(window, cx));
+                        }
                     })
                     .detach();
                 workspace

@@ -1,6 +1,8 @@
 use std::sync::Arc;
 use std::time::Duration;
 
+use heimlich::db::mongo::Page;
+use heimlich::db::mongo_shell::parse_script;
 use heimlich::db::postgres::browse_sql;
 use heimlich::db::{FindRequest, ObjectKind, Session, runtime, shell_json::parse_document};
 use heimlich::model::{DbKind, strip_password, with_password};
@@ -114,6 +116,100 @@ fn mongo_session_lists_and_finds_documents() {
         assert!(error.message.contains("$badOperator"), "{error}");
 
         session.cancel().await;
+        client.database(database).drop().await.unwrap();
+    });
+}
+
+#[test]
+fn mongo_session_runs_statements_and_changes_indexes() {
+    let Some(uri) = mongo_uri() else { return };
+    runtime().block_on(async {
+        let database = "heimlich_test_shell";
+        let client = mongodb::Client::with_uri_str(&uri).await.unwrap();
+        client.database(database).drop().await.unwrap();
+        let session = Session::connect(DbKind::Mongodb, &uri).await.unwrap();
+        let mongo = session.as_mongo().unwrap();
+        let run = async |text: &str| {
+            let statements = parse_script(text).unwrap();
+            let page = Page { skip: 0, limit: 50 };
+            let mut output = None;
+            for statement in &statements {
+                output = Some(mongo.run_statement(statement, database, page).await);
+            }
+            output.unwrap()
+        };
+
+        let output = run(
+            "db.orders.insertMany([{ _id: 1, status: 'OPEN', total: 10 }, { _id: 2, status: 'PAID', total: 20 }, { _id: 3, status: 'PAID', total: 30, customer: { city: 'Medan' } }])",
+        )
+        .await
+        .unwrap();
+        assert_eq!(output.summary, "Inserted 3 documents.");
+
+        let output = run("db.orders.find({ status: 'PAID' }).sort({ total: -1 })").await.unwrap();
+        let ids: Vec<&str> = output.rows.iter().map(|row| row[0].as_deref().unwrap()).collect();
+        assert_eq!(ids, ["3", "2"]);
+        assert_eq!(output.bson.len(), 2);
+        assert_eq!(output.summary, "Documents 1 to 2");
+
+        let output = run("db.orders.updateMany({ status: 'PAID' }, { $inc: { total: 1 } })").await.unwrap();
+        assert_eq!(output.summary, "Matched 2, modified 2.");
+
+        let output = run("db.orders.aggregate([{ $group: { _id: '$status', total: { $sum: '$total' } } }, { $sort: { _id: 1 } }])")
+            .await
+            .unwrap();
+        assert_eq!(output.columns, ["_id", "total"]);
+        let totals: Vec<&str> = output.rows.iter().map(|row| row[1].as_deref().unwrap()).collect();
+        assert_eq!(totals, ["10", "52"]);
+
+        let output = run("db.orders.deleteOne({ _id: 1 }); db.orders.countDocuments({})").await.unwrap();
+        assert_eq!(output.rows[0][0].as_deref(), Some("2"));
+
+        let output = run("show collections").await.unwrap();
+        assert_eq!(output.rows, [[Some("orders".to_string())]]);
+
+        let error = run("db.orders.find({ $badOperator: 1 })").await.unwrap_err();
+        assert!(!error.connection_lost, "{error}");
+        assert!(error.message.contains("$badOperator"), "{error}");
+
+        let fields = mongo.sample_fields(database, "orders").await.unwrap();
+        assert_eq!(fields, ["_id", "status", "total", "customer", "customer.city"]);
+
+        let name = mongo.create_index(database, "orders", doc! {"status": 1}, doc! {}).await.unwrap();
+        assert_eq!(name, "status_1");
+        mongo.modify_index(database, "orders", &name, doc! {"hidden": true}).await.unwrap();
+        let details = mongo.collection_details(database, "orders").await.unwrap();
+        assert_eq!(details.kind, "collection");
+        let index = details.indexes.iter().find(|index| index.name == "status_1").unwrap().clone();
+        assert_eq!(index.spec.get_bool("hidden"), Ok(true));
+        assert_eq!(heimlich::db::mongo::number(details.stats.get("count")), Some(2));
+
+        let error = mongo
+            .replace_index(database, "orders", &index.spec, doc! {"status": "not-a-type"}, doc! {})
+            .await
+            .unwrap_err();
+        assert!(error.message.ends_with("Heimlich created the old index again."), "{error}");
+        let name = mongo
+            .replace_index(database, "orders", &index.spec, doc! {"status": 1, "total": -1}, doc! {"unique": true})
+            .await
+            .unwrap();
+        assert_eq!(name, "status_1_total_-1");
+        let details = mongo.collection_details(database, "orders").await.unwrap();
+        let names: Vec<&str> = details.indexes.iter().map(|index| index.name.as_str()).collect();
+        assert_eq!(names, ["_id_", "status_1_total_-1"]);
+        assert_eq!(details.indexes[1].spec.get_bool("unique"), Ok(true));
+
+        mongo.drop_index(database, "orders", &name).await.unwrap();
+        mongo
+            .set_validation(database, "orders", doc! {"$jsonSchema": {"required": ["status"]}}, "moderate", "warn")
+            .await
+            .unwrap();
+        let details = mongo.collection_details(database, "orders").await.unwrap();
+        assert_eq!(details.indexes.len(), 1);
+        assert_eq!(details.options.get_str("validationLevel"), Ok("moderate"));
+        assert_eq!(details.options.get_str("validationAction"), Ok("warn"));
+        assert!(mongo.collection_details(database, "missing").await.is_err());
+
         client.database(database).drop().await.unwrap();
     });
 }

@@ -1,3 +1,4 @@
+use std::rc::Rc;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
@@ -7,50 +8,85 @@ use gpui_kit::component::input::{Editor, EditorState, Input, InputEvent, InputSt
 use gpui_kit::component::resizable::{h_resizable, resizable_panel, v_resizable};
 use gpui_kit::component::spinner::Spinner;
 use gpui_kit::component::table::{DataTable, TableEvent, TableState};
-use gpui_kit::component::{ActiveTheme as _, Disableable as _, IconName, Sizable as _, h_flex, v_flex};
+use gpui_kit::component::{
+    ActiveTheme as _, Disableable as _, IconName, Selectable as _, Sizable as _, h_flex, v_flex,
+};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::{
-    AnyElement, App, AppContext as _, ClipboardItem, Context, Entity, FocusHandle, Focusable,
-    InteractiveElement as _, IntoElement, ParentElement as _, Render, SharedString,
+    AnyElement, App, AppContext as _, ClipboardItem, Context, Entity, EventEmitter, FocusHandle,
+    Focusable, InteractiveElement as _, IntoElement, ParentElement as _, Render, SharedString,
     StatefulInteractiveElement as _, Styled as _, Subscription, Task, Window, div, px,
 };
 use tokio::task::{AbortHandle, JoinError};
 
-use crate::actions::{CancelQuery, CopyRow, QUERY_CONTEXT, RunQuery};
-use crate::db::mongo::MAX_FIND_LIMIT;
+use crate::actions::{CancelQuery, CopyRow, QUERY_CONTEXT, RunQuery, SelectAllRows, key_hint};
+use crate::db::mongo::{MAX_FIND_LIMIT, Page};
+use crate::db::mongo_shell::{Statement, find_fields, find_statement, parse_script};
 use crate::db::postgres::browse_sql;
 use crate::db::shell_json::parse_document;
 use crate::db::{self, DbError, FindRequest, QueryOutput, Session};
-use crate::model::DbKind;
+use crate::model::{DbKind, database_in_uri};
+use crate::prefs::{MongoQueryMode, ResultView};
 use crate::state::{AppEvent, AppState, Status};
+use crate::ui::doc_tree::DocTree;
+use crate::ui::mongo_complete::{MongoCompletion, highlight_match};
 use crate::ui::result_table::ResultDelegate;
 use crate::ui::{status_dot, status_label};
 
 const BROWSE_LIMIT: usize = 200;
-const DEFAULT_FIND_LIMIT: i64 = 50;
 
 pub enum TabTarget {
     Blank,
     Object { namespace: String, name: String },
 }
 
+pub enum QueryTabEvent {
+    CollectionInfo { database: String, collection: String },
+}
+
+struct MongoInputs {
+    namespace: Entity<InputState>,
+    filter: Entity<InputState>,
+    sort: Entity<InputState>,
+    limit: Entity<InputState>,
+    database: Entity<InputState>,
+    shell: Entity<EditorState>,
+    query_mode: MongoQueryMode,
+    generated: String,
+    skip: u64,
+    page_size: u64,
+    pageable: bool,
+}
+
 enum Mode {
-    Sql {
-        editor: Entity<EditorState>,
-    },
-    Mongo {
-        namespace: Entity<InputState>,
-        filter: Entity<InputState>,
-        sort: Entity<InputState>,
-        limit: Entity<InputState>,
-        skip: u64,
-        page_size: u64,
-    },
+    Sql { editor: Entity<EditorState> },
+    Mongo(MongoInputs),
 }
 
 enum Request {
     Sql(String),
     Find(FindRequest),
+    Shell {
+        statements: Vec<Statement>,
+        database: String,
+        page: Page,
+    },
+}
+
+struct Outcome {
+    output: QueryOutput,
+    database: Option<String>,
+    schema_changed: bool,
+}
+
+impl From<QueryOutput> for Outcome {
+    fn from(output: QueryOutput) -> Self {
+        Self {
+            output,
+            database: None,
+            schema_changed: false,
+        }
+    }
 }
 
 enum Run {
@@ -73,6 +109,8 @@ pub struct QueryTab {
     conn_id: String,
     mode: Mode,
     table: Entity<TableState<ResultDelegate>>,
+    tree: Entity<DocTree>,
+    view: ResultView,
     detail: Entity<EditorState>,
     detail_visible: bool,
     run: Run,
@@ -81,6 +119,51 @@ pub struct QueryTab {
     has_run: bool,
     focus_handle: FocusHandle,
     _subscriptions: Vec<Subscription>,
+}
+
+impl EventEmitter<QueryTabEvent> for QueryTab {}
+
+fn split_namespace(namespace: &str) -> Option<(&str, &str)> {
+    namespace
+        .trim()
+        .split_once('.')
+        .filter(|(database, collection)| !database.is_empty() && !collection.is_empty())
+}
+
+async fn run_shell(
+    session: &Session,
+    statements: Vec<Statement>,
+    mut database: String,
+    page: Page,
+) -> Result<Outcome, DbError> {
+    let mongo = session.as_mongo()?;
+    let count = statements.len();
+    let mut outcome = Outcome::from(QueryOutput::default());
+    for (index, statement) in statements.iter().enumerate() {
+        if let Statement::Use(name) = statement {
+            database = name.clone();
+            outcome.database = Some(name.clone());
+        }
+        let page = if index + 1 == count {
+            page
+        } else {
+            Page {
+                skip: 0,
+                limit: page.limit,
+            }
+        };
+        outcome.output = mongo
+            .run_statement(statement, &database, page)
+            .await
+            .map_err(|mut error| {
+                if count > 1 {
+                    error.message = format!("Statement {}: {}", index + 1, error.message);
+                }
+                error
+            })?;
+        outcome.schema_changed |= statement.changes_schema();
+    }
+    Ok(outcome)
 }
 
 impl QueryTab {
@@ -93,15 +176,20 @@ impl QueryTab {
         cx: &mut Context<Self>,
     ) -> Self {
         let mut subscriptions = Vec::new();
-        let table = cx.new(|cx| TableState::new(ResultDelegate::default(), window, cx));
+        let table = cx.new(|cx| {
+            TableState::new(ResultDelegate::default(), window, cx).select_on_modifier_click(false)
+        });
         subscriptions.push(cx.subscribe_in(&table, window, Self::on_table_event));
         subscriptions.push(cx.subscribe_in(&app, window, Self::on_app_event));
+        let tree = cx.new(DocTree::new);
+        subscriptions.push(cx.observe(&tree, |_, _, cx| cx.notify()));
         let detail = cx.new(|cx| {
             EditorState::new(window, cx)
                 .language("json")
                 .line_number(false)
                 .soft_wrap(true)
         });
+        let prefs = app.read(cx).prefs().clone();
 
         let (title, auto_run) = match &target {
             TabTarget::Blank => (SharedString::from("Query"), false),
@@ -126,9 +214,20 @@ impl QueryTab {
                 Mode::Sql { editor }
             }
             DbKind::Mongodb => {
-                let namespace_text = match &target {
-                    TabTarget::Blank => String::new(),
-                    TabTarget::Object { namespace, name } => format!("{namespace}.{name}"),
+                let (database_text, namespace_text, shell_text) = match &target {
+                    TabTarget::Blank => {
+                        let database = app
+                            .read(cx)
+                            .connection(&conn_id)
+                            .and_then(|config| database_in_uri(&config.uri))
+                            .unwrap_or_default();
+                        (database, String::new(), String::new())
+                    }
+                    TabTarget::Object { namespace, name } => (
+                        namespace.clone(),
+                        format!("{namespace}.{name}"),
+                        find_statement(name, "", "", ""),
+                    ),
                 };
                 let namespace = cx.new(|cx| {
                     InputState::new(window, cx)
@@ -140,19 +239,43 @@ impl QueryTab {
                 });
                 let sort = cx.new(|cx| InputState::new(window, cx).placeholder("{ _id: -1 }"));
                 let limit = cx.new(|cx| {
-                    InputState::new(window, cx).default_value(DEFAULT_FIND_LIMIT.to_string())
+                    InputState::new(window, cx).default_value(prefs.find_limit.to_string())
                 });
-                for input in [&namespace, &filter, &sort, &limit] {
+                let database = cx.new(|cx| {
+                    InputState::new(window, cx)
+                        .placeholder("database")
+                        .default_value(database_text)
+                });
+                for input in [&namespace, &filter, &sort, &limit, &database] {
                     subscriptions.push(cx.subscribe_in(input, window, Self::on_input_event));
                 }
-                Mode::Mongo {
+                let shell = cx.new(|cx| {
+                    EditorState::new(window, cx)
+                        .language("javascript")
+                        .line_number(true)
+                        .soft_wrap(false)
+                        .placeholder("db.collection.find({ })")
+                        .default_value(shell_text.clone())
+                });
+                let provider = MongoCompletion::new(app.clone(), conn_id.clone(), database.clone());
+                shell.update(cx, |editor, _| {
+                    let lsp = editor.lsp_mut();
+                    lsp.completion_provider = Some(Rc::new(provider));
+                    lsp.set_completion_highlighter(Rc::new(highlight_match));
+                });
+                Mode::Mongo(MongoInputs {
                     namespace,
                     filter,
                     sort,
                     limit,
+                    database,
+                    shell,
+                    query_mode: prefs.mongo_query_mode,
+                    generated: shell_text,
                     skip: 0,
-                    page_size: DEFAULT_FIND_LIMIT as u64,
-                }
+                    page_size: prefs.find_limit as u64,
+                    pageable: false,
+                })
             }
         };
 
@@ -165,6 +288,8 @@ impl QueryTab {
             conn_id,
             mode,
             table,
+            tree,
+            view: prefs.mongo_result_view,
             detail,
             detail_visible: false,
             run: Run::Idle,
@@ -184,8 +309,20 @@ impl QueryTab {
         self.title.clone()
     }
 
+    pub fn is_mongo(&self) -> bool {
+        matches!(self.mode, Mode::Mongo(_))
+    }
+
     pub fn is_running(&self) -> bool {
         matches!(self.run, Run::Running { .. })
+    }
+
+    fn find_limit(&self, cx: &App) -> i64 {
+        self.app.read(cx).prefs().find_limit
+    }
+
+    fn hint(&self, id: &str, cx: &App) -> String {
+        key_hint(id, &self.app.read(cx).prefs().keybindings, cx)
     }
 
     pub fn is_pristine(&self, cx: &App) -> bool {
@@ -194,7 +331,10 @@ impl QueryTab {
         }
         match &self.mode {
             Mode::Sql { editor } => editor.read(cx).value().trim().is_empty(),
-            Mode::Mongo { namespace, .. } => namespace.read(cx).value().trim().is_empty(),
+            Mode::Mongo(inputs) => match inputs.query_mode {
+                MongoQueryMode::Fields => inputs.namespace.read(cx).value().trim().is_empty(),
+                MongoQueryMode::Shell => inputs.shell.read(cx).value().trim().is_empty(),
+            },
         }
     }
 
@@ -203,21 +343,37 @@ impl QueryTab {
             Mode::Sql { editor } => {
                 editor.read(cx).value().trim() == browse_sql(namespace, name, BROWSE_LIMIT)
             }
-            Mode::Mongo { namespace: input, .. } => {
-                input.read(cx).value().trim() == format!("{namespace}.{name}")
-            }
+            Mode::Mongo(inputs) => match inputs.query_mode {
+                MongoQueryMode::Fields => {
+                    inputs.namespace.read(cx).value().trim() == format!("{namespace}.{name}")
+                }
+                MongoQueryMode::Shell => {
+                    inputs.database.read(cx).value().trim() == namespace
+                        && inputs.shell.read(cx).value().trim() == find_statement(name, "", "", "")
+                }
+            },
         }
     }
 
     pub fn open_object(&mut self, namespace: &str, name: &str, window: &mut Window, cx: &mut Context<Self>) {
-        match &self.mode {
+        match &mut self.mode {
             Mode::Sql { editor } => {
                 let sql = browse_sql(namespace, name, BROWSE_LIMIT);
                 editor.update(cx, |editor, cx| editor.set_value(sql, window, cx));
             }
-            Mode::Mongo { namespace: input, .. } => {
+            Mode::Mongo(inputs) => {
                 let text = format!("{namespace}.{name}");
-                input.update(cx, |input, cx| input.set_value(text, window, cx));
+                let statement = find_statement(name, "", "", "");
+                inputs
+                    .namespace
+                    .update(cx, |input, cx| input.set_value(text, window, cx));
+                inputs
+                    .database
+                    .update(cx, |input, cx| input.set_value(namespace.to_string(), window, cx));
+                inputs
+                    .shell
+                    .update(cx, |editor, cx| editor.set_value(statement.clone(), window, cx));
+                inputs.generated = statement;
             }
         }
         self.title = name.to_string().into();
@@ -227,15 +383,152 @@ impl QueryTab {
     pub fn focus_input(&self, window: &mut Window, cx: &mut Context<Self>) {
         match &self.mode {
             Mode::Sql { editor } => editor.update(cx, |editor, cx| editor.focus(window, cx)),
-            Mode::Mongo { namespace, filter, .. } => {
-                let target = if namespace.read(cx).value().trim().is_empty() {
-                    namespace
-                } else {
-                    filter
-                };
-                target.update(cx, |input, cx| input.focus(window, cx));
+            Mode::Mongo(inputs) => match inputs.query_mode {
+                MongoQueryMode::Fields => {
+                    let target = if inputs.namespace.read(cx).value().trim().is_empty() {
+                        &inputs.namespace
+                    } else {
+                        &inputs.filter
+                    };
+                    target.update(cx, |input, cx| input.focus(window, cx));
+                }
+                MongoQueryMode::Shell => {
+                    inputs.shell.update(cx, |editor, cx| editor.focus(window, cx))
+                }
+            },
+        }
+    }
+
+    pub fn collection_target(&self, cx: &App) -> Option<(String, String)> {
+        let Mode::Mongo(inputs) = &self.mode else {
+            return None;
+        };
+        match inputs.query_mode {
+            MongoQueryMode::Fields => split_namespace(&inputs.namespace.read(cx).value())
+                .map(|(database, collection)| (database.to_string(), collection.to_string())),
+            MongoQueryMode::Shell => {
+                let statements = parse_script(&inputs.shell.read(cx).value()).ok()?;
+                let mut database = inputs.database.read(cx).value().trim().to_string();
+                let mut found = None;
+                for statement in &statements {
+                    if let Statement::Use(name) = statement {
+                        database = name.clone();
+                    }
+                    if let Some((other, collection)) = statement.target() {
+                        let database = other.map_or_else(|| database.clone(), str::to_string);
+                        found = Some((database, collection.to_string()));
+                    }
+                }
+                found.filter(|(database, _)| !database.is_empty())
             }
         }
+    }
+
+    fn show_collection_info(&mut self, cx: &mut Context<Self>) {
+        match self.collection_target(cx) {
+            Some((database, collection)) => cx.emit(QueryTabEvent::CollectionInfo {
+                database,
+                collection,
+            }),
+            None => {
+                self.app.update(cx, |app, cx| {
+                    app.notice("Enter a collection first, or select one in the sidebar.", true, cx)
+                });
+            }
+        }
+    }
+
+    pub fn toggle_query_mode(&mut self, window: &mut Window, cx: &mut Context<Self>) -> bool {
+        let default_limit = self.find_limit(cx).to_string();
+        let Mode::Mongo(inputs) = &mut self.mode else {
+            return false;
+        };
+        match inputs.query_mode {
+            MongoQueryMode::Fields => {
+                let current = inputs.shell.read(cx).value().to_string();
+                let namespace = inputs.namespace.read(cx).value().to_string();
+                if (current.trim().is_empty() || current == inputs.generated)
+                    && let Some((database, collection)) = split_namespace(&namespace)
+                {
+                    let limit = inputs.limit.read(cx).value().trim().to_string();
+                    let limit = if limit == default_limit { String::new() } else { limit };
+                    let statement = find_statement(
+                        collection,
+                        &inputs.filter.read(cx).value(),
+                        &inputs.sort.read(cx).value(),
+                        &limit,
+                    );
+                    inputs
+                        .database
+                        .update(cx, |input, cx| input.set_value(database.to_string(), window, cx));
+                    inputs
+                        .shell
+                        .update(cx, |editor, cx| editor.set_value(statement.clone(), window, cx));
+                    inputs.generated = statement;
+                }
+                inputs.query_mode = MongoQueryMode::Shell;
+            }
+            MongoQueryMode::Shell => {
+                let text = inputs.shell.read(cx).value().to_string();
+                let current_database = inputs.database.read(cx).value().trim().to_string();
+                if let Ok(statements) = parse_script(&text)
+                    && let [statement] = statements.as_slice()
+                    && let Some((filter, sort, limit)) = find_fields(statement)
+                    && let Some((database, collection)) = statement.target()
+                {
+                    let database = database.map_or(current_database, str::to_string);
+                    if !database.is_empty() {
+                        let limit = if limit.is_empty() { default_limit } else { limit };
+                        let values = [
+                            (&inputs.namespace, format!("{database}.{collection}")),
+                            (&inputs.filter, filter),
+                            (&inputs.sort, sort),
+                            (&inputs.limit, limit),
+                        ];
+                        for (input, value) in values {
+                            input.update(cx, |input, cx| input.set_value(value, window, cx));
+                        }
+                    }
+                }
+                inputs.query_mode = MongoQueryMode::Fields;
+            }
+        }
+        inputs.skip = 0;
+        self.focus_input(window, cx);
+        cx.notify();
+        true
+    }
+
+    pub fn toggle_result_view(&mut self, cx: &mut Context<Self>) -> bool {
+        if !self.is_mongo() {
+            return false;
+        }
+        self.view = match self.view {
+            ResultView::Table => ResultView::Tree,
+            ResultView::Tree => ResultView::Table,
+        };
+        cx.notify();
+        true
+    }
+
+    fn shows_tree(&self, cx: &App) -> bool {
+        self.is_mongo() && self.view == ResultView::Tree && !self.tree.read(cx).is_empty()
+    }
+
+    pub fn expand_all(&mut self, expand: bool, cx: &mut Context<Self>) -> bool {
+        if !self.is_mongo() {
+            return false;
+        }
+        self.view = ResultView::Tree;
+        self.tree.update(cx, |tree, cx| {
+            if expand {
+                tree.expand_all(cx)
+            } else {
+                tree.collapse_all(cx)
+            }
+        });
+        cx.notify();
+        true
     }
 
     fn build_request(&self, cx: &App) -> Result<Request, String> {
@@ -253,41 +546,51 @@ impl QueryTab {
                 }
                 Ok(Request::Sql(sql.to_string()))
             }
-            Mode::Mongo {
-                namespace,
-                filter,
-                sort,
-                limit,
-                skip,
-                ..
-            } => {
-                let namespace = namespace.read(cx).value();
-                let (database, collection) = namespace
-                    .trim()
-                    .split_once('.')
-                    .filter(|(database, collection)| !database.is_empty() && !collection.is_empty())
-                    .ok_or("Enter the namespace as database.collection, or select a collection in the sidebar.")?;
-                let filter = parse_document(&filter.read(cx).value())
-                    .map_err(|error| format!("Filter: {error}"))?;
-                let sort = parse_document(&sort.read(cx).value())
-                    .map_err(|error| format!("Sort: {error}"))?;
-                let limit = Self::parse_limit(&limit.read(cx).value())?;
-                Ok(Request::Find(FindRequest {
-                    database: database.to_string(),
-                    collection: collection.to_string(),
-                    filter,
-                    sort: (!sort.is_empty()).then_some(sort),
-                    skip: *skip,
-                    limit,
-                }))
-            }
+            Mode::Mongo(inputs) => match inputs.query_mode {
+                MongoQueryMode::Fields => {
+                    let namespace = inputs.namespace.read(cx).value();
+                    let (database, collection) = split_namespace(&namespace).ok_or(
+                        "Enter the namespace as database.collection, or select a collection in the sidebar.",
+                    )?;
+                    let filter = parse_document(&inputs.filter.read(cx).value())
+                        .map_err(|error| format!("Filter: {error}"))?;
+                    let sort = parse_document(&inputs.sort.read(cx).value())
+                        .map_err(|error| format!("Sort: {error}"))?;
+                    let limit = self.parse_limit(&inputs.limit.read(cx).value(), cx)?;
+                    Ok(Request::Find(FindRequest {
+                        database: database.to_string(),
+                        collection: collection.to_string(),
+                        filter,
+                        sort: (!sort.is_empty()).then_some(sort),
+                        skip: inputs.skip,
+                        limit,
+                    }))
+                }
+                MongoQueryMode::Shell => {
+                    let editor = inputs.shell.read(cx);
+                    let selected = editor.selected_value();
+                    let text = if selected.trim().is_empty() {
+                        editor.value()
+                    } else {
+                        selected
+                    };
+                    Ok(Request::Shell {
+                        statements: parse_script(&text)?,
+                        database: inputs.database.read(cx).value().trim().to_string(),
+                        page: Page {
+                            skip: inputs.skip,
+                            limit: self.find_limit(cx),
+                        },
+                    })
+                }
+            },
         }
     }
 
-    fn parse_limit(text: &str) -> Result<i64, String> {
+    fn parse_limit(&self, text: &str, cx: &App) -> Result<i64, String> {
         let text = text.trim();
         if text.is_empty() {
-            return Ok(DEFAULT_FIND_LIMIT);
+            return Ok(self.find_limit(cx));
         }
         match text.parse::<i64>() {
             Ok(limit) if (1..=MAX_FIND_LIMIT).contains(&limit) => Ok(limit),
@@ -296,18 +599,18 @@ impl QueryTab {
     }
 
     pub fn run(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if let Mode::Mongo { skip, .. } = &mut self.mode {
-            *skip = 0;
+        if let Mode::Mongo(inputs) = &mut self.mode {
+            inputs.skip = 0;
         }
         self.execute(window, cx);
     }
 
     fn page(&mut self, forward: bool, window: &mut Window, cx: &mut Context<Self>) {
-        if let Mode::Mongo { skip, page_size, .. } = &mut self.mode {
-            *skip = if forward {
-                skip.saturating_add(*page_size)
+        if let Mode::Mongo(inputs) = &mut self.mode {
+            inputs.skip = if forward {
+                inputs.skip.saturating_add(inputs.page_size)
             } else {
-                skip.saturating_sub(*page_size)
+                inputs.skip.saturating_sub(inputs.page_size)
             };
         }
         self.execute(window, cx);
@@ -329,8 +632,30 @@ impl QueryTab {
             self.wait_for_connection(cx);
             return;
         };
-        if let (Mode::Mongo { page_size, .. }, Request::Find(find)) = (&mut self.mode, &request) {
-            *page_size = find.limit as u64;
+        if let Mode::Mongo(inputs) = &mut self.mode {
+            match &request {
+                Request::Find(find) => {
+                    inputs.page_size = find.limit as u64;
+                    inputs.pageable = true;
+                    self.title = find.collection.clone().into();
+                }
+                Request::Shell {
+                    statements, page, ..
+                } => {
+                    inputs.page_size = page.limit as u64;
+                    inputs.pageable = statements
+                        .last()
+                        .is_some_and(|statement| statement.pageable_find().is_some());
+                    let target = statements
+                        .iter()
+                        .rev()
+                        .find_map(|statement| statement.target());
+                    if let Some((_, collection)) = target {
+                        self.title = collection.to_string().into();
+                    }
+                }
+                Request::Sql(_) => {}
+            }
         }
         self.pending_run = false;
         self.has_run = true;
@@ -338,15 +663,22 @@ impl QueryTab {
         let worker = session.clone();
         let handle = db::runtime().spawn(async move {
             match request {
-                Request::Sql(sql) => worker.run_sql(&sql).await,
-                Request::Find(find) => worker.find(find).await,
+                Request::Sql(sql) => worker.run_sql(&sql).await.map(Outcome::from),
+                Request::Find(find) => worker.find(find).await.map(Outcome::from),
+                Request::Shell {
+                    statements,
+                    database,
+                    page,
+                } => run_shell(&worker, statements, database, page).await,
             }
         });
         let abort = handle.abort_handle();
         let task = cx.spawn_in(window, async move |this, cx| {
             let result = handle.await;
-            this.update_in(cx, |this, _, cx| this.finish(result, started.elapsed(), cx))
-                .ok();
+            this.update_in(cx, |this, window, cx| {
+                this.finish(result, started.elapsed(), window, cx)
+            })
+            .ok();
         });
         self.run = Run::Running {
             abort,
@@ -381,19 +713,39 @@ impl QueryTab {
 
     fn finish(
         &mut self,
-        result: Result<Result<QueryOutput, DbError>, JoinError>,
+        result: Result<Result<Outcome, DbError>, JoinError>,
         elapsed: Duration,
+        window: &mut Window,
         cx: &mut Context<Self>,
     ) {
         match result {
-            Ok(Ok(output)) => {
+            Ok(Ok(outcome)) => {
+                let Outcome {
+                    mut output,
+                    database,
+                    schema_changed,
+                } = outcome;
                 let summary = SharedString::from(output.summary.clone());
                 let rows = output.rows.len();
+                let documents = std::mem::take(&mut output.bson);
+                let first_number = output.offset + 1;
+                self.tree
+                    .update(cx, |tree, cx| tree.set_documents(documents, first_number, cx));
                 self.table.update(cx, |table, cx| {
                     table.delegate_mut().set_output(output);
                     table.clear_selection(cx);
                     table.refresh(cx);
                 });
+                if let (Some(database), Mode::Mongo(inputs)) = (database, &self.mode) {
+                    inputs
+                        .database
+                        .update(cx, |input, cx| input.set_value(database, window, cx));
+                }
+                if schema_changed {
+                    let conn_id = self.conn_id.clone();
+                    self.app
+                        .update(cx, |app, cx| app.refresh_namespaces(&conn_id, cx));
+                }
                 self.detail_visible = false;
                 self.run = Run::Done {
                     summary,
@@ -432,16 +784,49 @@ impl QueryTab {
         self.stop("The query was stopped.", true, cx);
     }
 
-    fn copy_row(&mut self, cx: &mut Context<Self>) {
+    fn selection(&self, cx: &App) -> (usize, Option<String>) {
+        if self.shows_tree(cx) {
+            let tree = self.tree.read(cx);
+            return (tree.selected_count(), tree.copy_text());
+        }
         let table = self.table.read(cx);
-        let json = table
-            .selected_row()
-            .and_then(|row| table.delegate().row_json(row));
-        if let Some(json) = json {
-            cx.write_to_clipboard(ClipboardItem::new_string(json));
+        let delegate = table.delegate();
+        let mut rows = delegate.marked_rows();
+        if rows.is_empty() {
+            rows.extend(table.selected_row());
+        }
+        (rows.len(), delegate.rows_json(&rows))
+    }
+
+    fn copy_rows(&mut self, cx: &mut Context<Self>) {
+        let (count, json) = self.selection(cx);
+        let Some(json) = json else {
+            cx.propagate();
+            return;
+        };
+        cx.write_to_clipboard(ClipboardItem::new_string(json));
+        let noun = if self.is_mongo() { "document" } else { "row" };
+        let text = if count == 1 {
+            format!("Copied 1 {noun} as JSON.")
+        } else {
+            format!("Copied {count} {noun}s as a JSON list.")
+        };
+        self.app.update(cx, |app, cx| app.notice(text, false, cx));
+    }
+
+    fn select_all_rows(&mut self, cx: &mut Context<Self>) {
+        if self.shows_tree(cx) {
+            self.tree.update(cx, |tree, cx| tree.select_all(cx));
+        } else if !self.table.read(cx).delegate().is_empty() {
+            self.table.update(cx, |table, cx| {
+                table.delegate_mut().mark_all();
+                cx.notify();
+            });
         } else {
             cx.propagate();
+            return;
         }
+        cx.notify();
     }
 
     fn on_table_event(
@@ -453,8 +838,22 @@ impl QueryTab {
     ) {
         let row = match event {
             TableEvent::SelectRow(row) | TableEvent::DoubleClickedRow(row) => *row,
+            TableEvent::ClearSelection => {
+                table.update(cx, |table, cx| {
+                    table.delegate_mut().clear_marks();
+                    cx.notify();
+                });
+                cx.notify();
+                return;
+            }
             _ => return,
         };
+        if !table.read(cx).delegate().is_marked(row) {
+            table.update(cx, |table, cx| {
+                table.delegate_mut().mark_only(row);
+                cx.notify();
+            });
+        }
         let Some(json) = table.read(cx).delegate().row_json(row) else {
             return;
         };
@@ -501,6 +900,7 @@ impl QueryTab {
                 }
                 cx.notify();
             }
+            AppEvent::PreferencesChanged | AppEvent::KeymapChanged => cx.notify(),
             _ => {}
         }
     }
@@ -512,7 +912,7 @@ impl QueryTab {
                 .small()
                 .icon(IconName::Square)
                 .label("Stop")
-                .tooltip("Stop the query (⌘.)")
+                .tooltip(format!("Stop the query{}", self.hint("cancel_query", cx)))
                 .on_click(cx.listener(|this, _, _, cx| this.cancel(cx)))
                 .into_any_element()
         } else {
@@ -522,10 +922,42 @@ impl QueryTab {
                 .icon(IconName::Play)
                 .label("Run")
                 .loading(self.pending_run)
-                .tooltip("Run the query (⌘↵)")
+                .tooltip(format!("Run the query{}", self.hint("run_query", cx)))
                 .on_click(cx.listener(|this, _, window, cx| this.run(window, cx)))
                 .into_any_element()
         }
+    }
+
+    fn render_mode_buttons(&self, query_mode: MongoQueryMode, cx: &mut Context<Self>) -> AnyElement {
+        let (icon, tooltip) = match query_mode {
+            MongoQueryMode::Fields => (Lucide::SquareTerminal, "Change to free text"),
+            MongoQueryMode::Shell => (Lucide::ListFilter, "Change to the filter fields"),
+        };
+        h_flex()
+            .gap_1()
+            .flex_shrink_0()
+            .child(
+                Button::new("collection-info")
+                    .ghost()
+                    .small()
+                    .icon(Lucide::Info)
+                    .tooltip(format!(
+                        "Show the indexes and the collection information{}",
+                        self.hint("collection_info", cx)
+                    ))
+                    .on_click(cx.listener(|this, _, _, cx| this.show_collection_info(cx))),
+            )
+            .child(
+                Button::new("query-mode")
+                    .ghost()
+                    .small()
+                    .icon(icon)
+                    .tooltip(format!("{tooltip}{}", self.hint("toggle_query_mode", cx)))
+                    .on_click(cx.listener(|this, _, window, cx| {
+                        this.toggle_query_mode(window, cx);
+                    })),
+            )
+            .into_any_element()
     }
 
     fn render_field(label: &'static str, input: &Entity<InputState>, cx: &App) -> Input {
@@ -537,26 +969,32 @@ impl QueryTab {
         )
     }
 
+    fn render_editor_bar(&self, cx: &mut Context<Self>) -> gpui_kit::Div {
+        h_flex()
+            .h_9()
+            .px_2()
+            .gap_2()
+            .flex_shrink_0()
+            .border_b_1()
+            .border_color(cx.theme().border)
+            .child(self.render_run_button(cx))
+    }
+
     fn render_query(&self, cx: &mut Context<Self>) -> AnyElement {
-        match &self.mode {
-            Mode::Sql { editor } => v_flex()
+        let muted = cx.theme().muted_foreground;
+        let hint = move || {
+            div()
+                .flex_1()
+                .min_w_0()
+                .truncate()
+                .text_xs()
+                .text_color(muted)
+                .child("Select text to run only the selection.")
+        };
+        let editor_panel = |bar: gpui_kit::Div, editor: &Entity<EditorState>| {
+            v_flex()
                 .size_full()
-                .child(
-                    h_flex()
-                        .h_9()
-                        .px_2()
-                        .gap_2()
-                        .flex_shrink_0()
-                        .border_b_1()
-                        .border_color(cx.theme().border)
-                        .child(self.render_run_button(cx))
-                        .child(
-                            div()
-                                .text_xs()
-                                .text_color(cx.theme().muted_foreground)
-                                .child("Select text to run only the selection."),
-                        ),
-                )
+                .child(bar)
                 .child(
                     div().flex_1().min_h_0().child(
                         Editor::new(editor)
@@ -565,31 +1003,42 @@ impl QueryTab {
                             .size_full(),
                     ),
                 )
-                .into_any_element(),
-            Mode::Mongo {
-                namespace,
-                filter,
-                sort,
-                limit,
-                ..
-            } => h_flex()
-                .w_full()
-                .p_2()
-                .gap_2()
-                .flex_shrink_0()
-                .border_b_1()
-                .border_color(cx.theme().border)
-                .child(div().w(px(220.)).child(Input::new(namespace).small()))
-                .child(
-                    div()
-                        .flex_1()
-                        .min_w_0()
-                        .child(Self::render_field("Filter", filter, cx)),
-                )
-                .child(div().w(px(200.)).child(Self::render_field("Sort", sort, cx)))
-                .child(div().w(px(96.)).child(Self::render_field("Limit", limit, cx)))
-                .child(self.render_run_button(cx))
-                .into_any_element(),
+                .into_any_element()
+        };
+        match &self.mode {
+            Mode::Sql { editor } => editor_panel(self.render_editor_bar(cx).child(hint()), editor),
+            Mode::Mongo(inputs) => match inputs.query_mode {
+                MongoQueryMode::Fields => h_flex()
+                    .w_full()
+                    .p_2()
+                    .gap_2()
+                    .flex_shrink_0()
+                    .border_b_1()
+                    .border_color(cx.theme().border)
+                    .child(div().w(px(220.)).child(Input::new(&inputs.namespace).small()))
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .child(Self::render_field("Filter", &inputs.filter, cx)),
+                    )
+                    .child(div().w(px(200.)).child(Self::render_field("Sort", &inputs.sort, cx)))
+                    .child(div().w(px(96.)).child(Self::render_field("Limit", &inputs.limit, cx)))
+                    .child(self.render_mode_buttons(inputs.query_mode, cx))
+                    .child(self.render_run_button(cx))
+                    .into_any_element(),
+                MongoQueryMode::Shell => editor_panel(
+                    self.render_editor_bar(cx)
+                        .child(
+                            div()
+                                .w(px(220.))
+                                .child(Self::render_field("Database", &inputs.database, cx)),
+                        )
+                        .child(hint())
+                        .child(self.render_mode_buttons(inputs.query_mode, cx)),
+                    &inputs.shell,
+                ),
+            },
         }
     }
 
@@ -630,11 +1079,17 @@ impl QueryTab {
                 return self.render_message("Heimlich connects, then runs the query.", false, cx);
             }
             Run::Idle => {
+                let run_keys = self.hint("run_query", cx);
                 let hint = match &self.mode {
-                    Mode::Sql { .. } => "Enter a SQL statement, then press ⌘↵.",
-                    Mode::Mongo { .. } => {
-                        "Select a collection in the sidebar, or enter a namespace and press ↵."
-                    }
+                    Mode::Sql { .. } => format!("Enter a SQL statement, then run it{run_keys}."),
+                    Mode::Mongo(inputs) => match inputs.query_mode {
+                        MongoQueryMode::Fields => {
+                            "Select a collection in the sidebar, or enter a namespace and press ↵.".to_string()
+                        }
+                        MongoQueryMode::Shell => format!(
+                            "Enter a statement, for example db.orders.find({{ status: \"PAID\" }}), then run it{run_keys}."
+                        ),
+                    },
                 };
                 return self.render_message(hint, false, cx);
             }
@@ -644,6 +1099,9 @@ impl QueryTab {
             _ => {}
         }
 
+        if self.shows_tree(cx) {
+            return div().size_full().child(self.tree.clone()).into_any_element();
+        }
         let table = DataTable::new(&self.table)
             .small()
             .stripe(true)
@@ -765,6 +1223,66 @@ impl QueryTab {
         )
     }
 
+    fn render_view_buttons(&self, cx: &mut Context<Self>) -> AnyElement {
+        let tree = self.view == ResultView::Tree;
+        let view_hint = self.hint("toggle_result_view", cx);
+        let set_view = |view: ResultView| {
+            cx.listener(move |this, _, _, cx| {
+                this.view = view;
+                cx.notify();
+            })
+        };
+        h_flex()
+            .gap_1()
+            .child(
+                Button::new("view-table")
+                    .ghost()
+                    .xsmall()
+                    .icon(Lucide::Table)
+                    .selected(!tree)
+                    .tooltip(format!("Show the documents as a table{view_hint}"))
+                    .on_click(set_view(ResultView::Table)),
+            )
+            .child(
+                Button::new("view-tree")
+                    .ghost()
+                    .xsmall()
+                    .icon(Lucide::ListTree)
+                    .selected(tree)
+                    .tooltip(format!("Show the documents as trees{view_hint}"))
+                    .on_click(set_view(ResultView::Tree)),
+            )
+            .when(tree, |this| {
+                this.child(
+                    Button::new("expand-all")
+                        .ghost()
+                        .xsmall()
+                        .icon(Lucide::ChevronsUpDown)
+                        .tooltip(format!(
+                            "Expand all documents recursively{}",
+                            self.hint("expand_all", cx)
+                        ))
+                        .on_click(cx.listener(|this, _, _, cx| {
+                            this.expand_all(true, cx);
+                        })),
+                )
+                .child(
+                    Button::new("collapse-all")
+                        .ghost()
+                        .xsmall()
+                        .icon(Lucide::ChevronsDownUp)
+                        .tooltip(format!(
+                            "Collapse all documents{}",
+                            self.hint("collapse_all", cx)
+                        ))
+                        .on_click(cx.listener(|this, _, _, cx| {
+                            this.expand_all(false, cx);
+                        })),
+                )
+            })
+            .into_any_element()
+    }
+
     fn render_status(&self, status: &Status, cx: &mut Context<Self>) -> AnyElement {
         let name = self
             .app
@@ -783,11 +1301,14 @@ impl QueryTab {
             _ => None,
         };
         let pager = match (&self.mode, &self.run) {
-            (Mode::Mongo { skip, page_size, .. }, Run::Done { rows, .. }) => {
-                Some((*skip > 0, *rows as u64 >= *page_size))
+            (Mode::Mongo(inputs), Run::Done { rows, .. }) if inputs.pageable => {
+                Some((inputs.skip > 0, *rows as u64 >= inputs.page_size))
             }
             _ => None,
         };
+        let has_result = !self.table.read(cx).delegate().is_empty();
+        let (selected, _) = self.selection(cx);
+        let copy_hint = self.hint("copy_rows", cx);
         h_flex()
             .h_7()
             .px_2()
@@ -801,6 +1322,23 @@ impl QueryTab {
             .child(name)
             .child(status_label(status))
             .child(div().flex_1())
+            .when(has_result && selected > 0, |this| {
+                this.child(format!("{selected} selected")).child(
+                    Button::new("copy-selection")
+                        .ghost()
+                        .xsmall()
+                        .icon(Lucide::Copy)
+                        .tooltip(if selected == 1 {
+                            format!("Copy as JSON{copy_hint}")
+                        } else {
+                            format!("Copy as a JSON list{copy_hint}")
+                        })
+                        .on_click(cx.listener(|this, _, _, cx| this.copy_rows(cx))),
+                )
+            })
+            .when(has_result && self.is_mongo(), |this| {
+                this.child(self.render_view_buttons(cx))
+            })
             .children(result)
             .children(pager.map(|(has_previous, has_next)| {
                 h_flex()
@@ -837,8 +1375,12 @@ impl Focusable for QueryTab {
 impl Render for QueryTab {
     fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let status = self.app.read(cx).status(&self.conn_id);
-        let body = match &self.mode {
-            Mode::Sql { .. } => v_resizable("query-split")
+        let uses_editor = match &self.mode {
+            Mode::Sql { .. } => true,
+            Mode::Mongo(inputs) => inputs.query_mode == MongoQueryMode::Shell,
+        };
+        let body = if uses_editor {
+            v_resizable("query-split")
                 .child(
                     resizable_panel()
                         .size(px(220.))
@@ -846,12 +1388,13 @@ impl Render for QueryTab {
                         .child(self.render_query(cx)),
                 )
                 .child(resizable_panel().child(self.render_results(cx)))
-                .into_any_element(),
-            Mode::Mongo { .. } => v_flex()
+                .into_any_element()
+        } else {
+            v_flex()
                 .size_full()
                 .child(self.render_query(cx))
                 .child(div().flex_1().min_h_0().child(self.render_results(cx)))
-                .into_any_element(),
+                .into_any_element()
         };
         v_flex()
             .id(("query-tab", cx.entity_id()))
@@ -859,7 +1402,8 @@ impl Render for QueryTab {
             .track_focus(&self.focus_handle)
             .on_action(cx.listener(|this, _: &RunQuery, window, cx| this.run(window, cx)))
             .on_action(cx.listener(|this, _: &CancelQuery, _, cx| this.cancel(cx)))
-            .on_action(cx.listener(|this, _: &CopyRow, _, cx| this.copy_row(cx)))
+            .on_action(cx.listener(|this, _: &CopyRow, _, cx| this.copy_rows(cx)))
+            .on_action(cx.listener(|this, _: &SelectAllRows, _, cx| this.select_all_rows(cx)))
             .size_full()
             .children(self.render_banner(&status, cx))
             .child(div().flex_1().min_h_0().child(body))

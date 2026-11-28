@@ -1,0 +1,692 @@
+use std::collections::{BTreeSet, HashSet};
+use std::ops::Range;
+
+use gpui_kit::component::menu::{ContextMenuExt as _, PopupMenu, PopupMenuItem};
+use gpui_kit::component::scroll::ScrollableElement as _;
+use gpui_kit::component::{ActiveTheme as _, Icon, IconName, Sizable as _, h_flex};
+use gpui_kit::prelude::FluentBuilder as _;
+use gpui_kit::{
+    AnyElement, App, ClipboardItem, Context, ElementId, Entity, FocusHandle, Focusable,
+    InteractiveElement as _, IntoElement, Modifiers, MouseButton, MouseDownEvent,
+    ParentElement as _, Render, SharedString, Styled as _, UniformListScrollHandle, Window, div,
+    px, uniform_list,
+};
+use mongodb::bson::{Bson, Document};
+
+use crate::ui::result_table::{copy_label, json_list};
+
+const SEPARATOR: char = '\u{1f}';
+const ROW_HEIGHT: f32 = 24.;
+const INDENT: f32 = 16.;
+const MAX_TEXT_CHARS: usize = 200;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum ValueKind {
+    Container,
+    Text,
+    Number,
+    Keyword,
+    Special,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+struct TreeRow {
+    path: String,
+    document: usize,
+    depth: usize,
+    key: SharedString,
+    value: SharedString,
+    kind: ValueKind,
+    expandable: bool,
+    expanded: bool,
+}
+
+fn counted(count: usize, noun: &str) -> String {
+    if count == 1 {
+        format!("1 {noun}")
+    } else {
+        format!("{count} {noun}s")
+    }
+}
+
+fn shortened(text: String) -> String {
+    if text.chars().count() <= MAX_TEXT_CHARS {
+        return text;
+    }
+    let mut short: String = text.chars().take(MAX_TEXT_CHARS).collect();
+    short.push('…');
+    short
+}
+
+fn preview(value: &Bson) -> (String, ValueKind) {
+    match value {
+        Bson::Document(document) => (
+            format!("{{ {} }}", counted(document.len(), "field")),
+            ValueKind::Container,
+        ),
+        Bson::Array(items) => (
+            format!("[ {} ]", counted(items.len(), "item")),
+            ValueKind::Container,
+        ),
+        Bson::String(text) => (
+            shortened(serde_json::to_string(text).unwrap_or_default()),
+            ValueKind::Text,
+        ),
+        Bson::Int32(number) => (number.to_string(), ValueKind::Number),
+        Bson::Int64(number) => (number.to_string(), ValueKind::Number),
+        Bson::Double(number) => (number.to_string(), ValueKind::Number),
+        Bson::Decimal128(number) => (format!("NumberDecimal(\"{number}\")"), ValueKind::Number),
+        Bson::Boolean(flag) => (flag.to_string(), ValueKind::Keyword),
+        Bson::Null => ("null".into(), ValueKind::Keyword),
+        Bson::Undefined => ("undefined".into(), ValueKind::Keyword),
+        Bson::ObjectId(id) => (format!("ObjectId(\"{}\")", id.to_hex()), ValueKind::Special),
+        Bson::DateTime(date) => (
+            match date.try_to_rfc3339_string() {
+                Ok(text) => format!("ISODate(\"{text}\")"),
+                Err(_) => format!("Date({})", date.timestamp_millis()),
+            },
+            ValueKind::Special,
+        ),
+        Bson::RegularExpression(regex) => (
+            format!("/{}/{}", regex.pattern, regex.options),
+            ValueKind::Special,
+        ),
+        Bson::Timestamp(timestamp) => (
+            format!("Timestamp({}, {})", timestamp.time, timestamp.increment),
+            ValueKind::Special,
+        ),
+        other => (
+            shortened(
+                serde_json::to_string(&other.clone().into_relaxed_extjson()).unwrap_or_default(),
+            ),
+            ValueKind::Special,
+        ),
+    }
+}
+
+fn document_summary(document: &Document) -> String {
+    let fields = counted(document.len(), "field");
+    match document.get("_id") {
+        Some(id) if !matches!(id, Bson::Document(_) | Bson::Array(_)) => {
+            format!("_id: {} · {fields}", preview(id).0)
+        }
+        _ => fields,
+    }
+}
+
+fn child_path(parent: &str, key: &str) -> String {
+    format!("{parent}{SEPARATOR}{key}")
+}
+
+fn has_children(value: &Bson) -> bool {
+    match value {
+        Bson::Document(document) => !document.is_empty(),
+        Bson::Array(items) => !items.is_empty(),
+        _ => false,
+    }
+}
+
+fn push_rows(
+    value: &Bson,
+    path: String,
+    document: usize,
+    depth: usize,
+    key: SharedString,
+    expanded: &HashSet<String>,
+    rows: &mut Vec<TreeRow>,
+) {
+    let expandable = has_children(value);
+    let is_expanded = expandable && expanded.contains(&path);
+    let (text, kind) = match value {
+        Bson::Document(fields) if depth == 0 => (document_summary(fields), ValueKind::Container),
+        other => preview(other),
+    };
+    rows.push(TreeRow {
+        path: path.clone(),
+        document,
+        depth,
+        key,
+        value: text.into(),
+        kind,
+        expandable,
+        expanded: is_expanded,
+    });
+    if !is_expanded {
+        return;
+    }
+    match value {
+        Bson::Document(fields) => {
+            for (name, child) in fields {
+                push_rows(
+                    child,
+                    child_path(&path, name),
+                    document,
+                    depth + 1,
+                    name.clone().into(),
+                    expanded,
+                    rows,
+                );
+            }
+        }
+        Bson::Array(items) => {
+            for (index, child) in items.iter().enumerate() {
+                let name = index.to_string();
+                push_rows(
+                    child,
+                    child_path(&path, &name),
+                    document,
+                    depth + 1,
+                    name.into(),
+                    expanded,
+                    rows,
+                );
+            }
+        }
+        _ => {}
+    }
+}
+
+fn flatten(documents: &[Bson], first_number: u64, expanded: &HashSet<String>) -> Vec<TreeRow> {
+    let mut rows = Vec::new();
+    for (index, document) in documents.iter().enumerate() {
+        let number = first_number + index as u64;
+        push_rows(
+            document,
+            index.to_string(),
+            index,
+            0,
+            number.to_string().into(),
+            expanded,
+            &mut rows,
+        );
+    }
+    rows
+}
+
+fn container_paths(value: &Bson, path: &str, paths: &mut Vec<String>) {
+    match value {
+        Bson::Document(fields) => {
+            paths.push(path.to_string());
+            for (name, child) in fields {
+                container_paths(child, &child_path(path, name), paths);
+            }
+        }
+        Bson::Array(items) => {
+            paths.push(path.to_string());
+            for (index, child) in items.iter().enumerate() {
+                container_paths(child, &child_path(path, &index.to_string()), paths);
+            }
+        }
+        _ => {}
+    }
+}
+
+fn resolve<'a>(documents: &'a [Bson], path: &str) -> Option<&'a Bson> {
+    let mut parts = path.split(SEPARATOR);
+    let mut value = documents.get(parts.next()?.parse::<usize>().ok()?)?;
+    for part in parts {
+        value = match value {
+            Bson::Document(fields) => fields.get(part)?,
+            Bson::Array(items) => items.get(part.parse::<usize>().ok()?)?,
+            _ => return None,
+        };
+    }
+    Some(value)
+}
+
+fn field_path(path: &str) -> String {
+    path.split(SEPARATOR).skip(1).collect::<Vec<_>>().join(".")
+}
+
+fn value_text(value: &Bson) -> String {
+    match value {
+        Bson::String(text) => text.clone(),
+        other => serde_json::to_string_pretty(&other.clone().into_relaxed_extjson())
+            .unwrap_or_default(),
+    }
+}
+
+pub struct DocTree {
+    documents: Vec<Bson>,
+    first_number: u64,
+    expanded: HashSet<String>,
+    rows: Vec<TreeRow>,
+    selected: BTreeSet<usize>,
+    anchor: Option<usize>,
+    menu_row: Option<usize>,
+    scroll: UniformListScrollHandle,
+    focus_handle: FocusHandle,
+}
+
+impl DocTree {
+    pub fn new(cx: &mut Context<Self>) -> Self {
+        Self {
+            documents: Vec::new(),
+            first_number: 1,
+            expanded: HashSet::new(),
+            rows: Vec::new(),
+            selected: BTreeSet::new(),
+            anchor: None,
+            menu_row: None,
+            scroll: UniformListScrollHandle::new(),
+            focus_handle: cx.focus_handle(),
+        }
+    }
+
+    pub fn set_documents(&mut self, documents: Vec<Document>, first_number: u64, cx: &mut Context<Self>) {
+        self.documents = documents.into_iter().map(Bson::Document).collect();
+        self.first_number = first_number;
+        self.expanded = (0..self.documents.len()).map(|index| index.to_string()).collect();
+        self.selected.clear();
+        self.anchor = None;
+        self.menu_row = None;
+        self.scroll = UniformListScrollHandle::new();
+        self.rebuild(cx);
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.documents.is_empty()
+    }
+
+    pub fn selected_count(&self) -> usize {
+        self.selected.len()
+    }
+
+    fn rebuild(&mut self, cx: &mut Context<Self>) {
+        self.rows = flatten(&self.documents, self.first_number, &self.expanded);
+        cx.notify();
+    }
+
+    pub fn expand_all(&mut self, cx: &mut Context<Self>) {
+        let mut paths = Vec::new();
+        for (index, document) in self.documents.iter().enumerate() {
+            container_paths(document, &index.to_string(), &mut paths);
+        }
+        self.expanded = paths.into_iter().collect();
+        self.rebuild(cx);
+    }
+
+    pub fn collapse_all(&mut self, cx: &mut Context<Self>) {
+        self.expanded.clear();
+        self.rebuild(cx);
+    }
+
+    pub fn select_all(&mut self, cx: &mut Context<Self>) {
+        self.selected = (0..self.documents.len()).collect();
+        cx.notify();
+    }
+
+    pub fn clear_selection(&mut self, cx: &mut Context<Self>) {
+        self.selected.clear();
+        self.anchor = None;
+        cx.notify();
+    }
+
+    fn click_document(&mut self, document: usize, modifiers: Modifiers) {
+        if modifiers.shift {
+            let anchor = self.anchor.unwrap_or(document);
+            self.selected = (anchor.min(document)..=anchor.max(document)).collect();
+            self.anchor = Some(anchor);
+        } else if modifiers.platform {
+            if !self.selected.remove(&document) {
+                self.selected.insert(document);
+            }
+            self.anchor = Some(document);
+        } else {
+            self.selected = BTreeSet::from([document]);
+            self.anchor = Some(document);
+        }
+    }
+
+    fn toggle(&mut self, row_ix: usize, cx: &mut Context<Self>) {
+        let Some(row) = self.rows.get(row_ix).filter(|row| row.expandable) else {
+            return;
+        };
+        if !self.expanded.remove(&row.path) {
+            self.expanded.insert(row.path.clone());
+        }
+        self.rebuild(cx);
+    }
+
+    fn expand_recursively(&mut self, row_ix: usize, cx: &mut Context<Self>) {
+        let Some(row) = self.rows.get(row_ix) else {
+            return;
+        };
+        let mut paths = Vec::new();
+        if let Some(value) = resolve(&self.documents, &row.path) {
+            container_paths(value, &row.path, &mut paths);
+        }
+        self.expanded.extend(paths);
+        self.rebuild(cx);
+    }
+
+    fn collapse_recursively(&mut self, row_ix: usize, cx: &mut Context<Self>) {
+        let Some(row) = self.rows.get(row_ix) else {
+            return;
+        };
+        let nested = format!("{}{SEPARATOR}", row.path);
+        let path = row.path.clone();
+        self.expanded
+            .retain(|other| *other != path && !other.starts_with(&nested));
+        self.rebuild(cx);
+    }
+
+    fn documents_json(&self, documents: &[usize]) -> Option<String> {
+        let mut values = documents
+            .iter()
+            .filter_map(|index| self.documents.get(*index))
+            .map(|document| document.clone().into_relaxed_extjson());
+        if documents.len() == 1 {
+            return serde_json::to_string_pretty(&values.next()?).ok();
+        }
+        let values: Vec<_> = values.collect();
+        if values.is_empty() {
+            return None;
+        }
+        json_list(values)
+    }
+
+    pub fn copy_text(&self) -> Option<String> {
+        let documents: Vec<usize> = self.selected.iter().copied().collect();
+        self.documents_json(&documents)
+    }
+
+    fn on_row_down(&mut self, row_ix: usize, event: &MouseDownEvent, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(document) = self.rows.get(row_ix).map(|row| row.document) else {
+            return;
+        };
+        self.focus_handle.focus(window, cx);
+        let plain = !(event.modifiers.shift || event.modifiers.platform);
+        self.click_document(document, event.modifiers);
+        if plain && event.click_count == 2 {
+            self.toggle(row_ix, cx);
+        }
+        cx.notify();
+    }
+
+    fn on_row_menu(&mut self, row_ix: usize, cx: &mut Context<Self>) {
+        let Some(document) = self.rows.get(row_ix).map(|row| row.document) else {
+            return;
+        };
+        self.menu_row = Some(row_ix);
+        if !self.selected.contains(&document) {
+            self.selected = BTreeSet::from([document]);
+            self.anchor = Some(document);
+        }
+        cx.notify();
+    }
+
+    fn build_menu(&self, menu: PopupMenu, view: &Entity<Self>) -> PopupMenu {
+        let Some((row_ix, row)) = self
+            .menu_row
+            .and_then(|row_ix| Some((row_ix, self.rows.get(row_ix)?)))
+        else {
+            return menu;
+        };
+        let act = |label: &'static str, action: fn(&mut Self, usize, &mut Context<Self>)| {
+            let view = view.clone();
+            PopupMenuItem::new(label).on_click(move |_, _, cx| {
+                view.update(cx, |this, cx| action(this, row_ix, cx));
+            })
+        };
+        let copy = |label: String, text: String| {
+            PopupMenuItem::new(label).on_click(move |_, _, cx| {
+                cx.write_to_clipboard(ClipboardItem::new_string(text.clone()));
+            })
+        };
+        let mut menu = menu;
+        if row.expandable {
+            menu = menu
+                .item(act("Expand Recursively", Self::expand_recursively))
+                .item(act("Collapse Recursively", Self::collapse_recursively))
+                .separator();
+        }
+        if row.depth > 0 {
+            if let Some(value) = resolve(&self.documents, &row.path) {
+                menu = menu.item(copy("Copy Value".into(), value_text(value)));
+            }
+            menu = menu.item(copy("Copy Field Path".into(), field_path(&row.path)));
+        }
+        let documents: Vec<usize> = self.selected.iter().copied().collect();
+        match self.documents_json(&documents) {
+            Some(json) => menu.item(copy(copy_label(documents.len(), "Document"), json)),
+            None => menu,
+        }
+    }
+
+    fn render_row(&self, row_ix: usize, cx: &mut Context<Self>) -> AnyElement {
+        let row = &self.rows[row_ix];
+        let theme = cx.theme();
+        let muted = theme.muted_foreground;
+        let selected = self.selected.contains(&row.document);
+        let value_color = match row.kind {
+            ValueKind::Container => muted,
+            ValueKind::Text => theme.green,
+            ValueKind::Number => theme.blue,
+            ValueKind::Keyword => theme.magenta,
+            ValueKind::Special => theme.yellow,
+        };
+        let key_color = if row.depth == 0 { muted } else { theme.foreground };
+        let chevron = div()
+            .id(("doc-chevron", row_ix))
+            .w(px(INDENT))
+            .h_full()
+            .flex()
+            .flex_shrink_0()
+            .items_center()
+            .justify_center()
+            .when(row.expandable, |this| {
+                let icon = if row.expanded {
+                    IconName::ChevronDown
+                } else {
+                    IconName::ChevronRight
+                };
+                this.cursor_pointer()
+                    .child(Icon::new(icon).xsmall().text_color(muted))
+                    .on_mouse_down(
+                        MouseButton::Left,
+                        cx.listener(move |this, event: &MouseDownEvent, _, cx| {
+                            cx.stop_propagation();
+                            let expanded = this.rows.get(row_ix).is_some_and(|row| row.expanded);
+                            match (event.modifiers.alt, expanded) {
+                                (true, true) => this.collapse_recursively(row_ix, cx),
+                                (true, false) => this.expand_recursively(row_ix, cx),
+                                (false, _) => this.toggle(row_ix, cx),
+                            }
+                        }),
+                    )
+            });
+        h_flex()
+            .id(ElementId::Name(format!("doc-row-{}", row.path).into()))
+            .w_full()
+            .h(px(ROW_HEIGHT))
+            .pl(px(6. + INDENT * row.depth as f32))
+            .pr_3()
+            .gap_1()
+            .when(row.depth == 0 && row_ix > 0, |this| {
+                this.border_t_1().border_color(theme.border)
+            })
+            .map(|this| {
+                if selected {
+                    this.bg(theme.tokens.table_active)
+                } else {
+                    this.hover(|this| this.bg(theme.tokens.table_hover))
+                }
+            })
+            .on_mouse_down(
+                MouseButton::Left,
+                cx.listener(move |this, event: &MouseDownEvent, window, cx| {
+                    this.on_row_down(row_ix, event, window, cx)
+                }),
+            )
+            .on_mouse_down(
+                MouseButton::Right,
+                cx.listener(move |this, _: &MouseDownEvent, _, cx| this.on_row_menu(row_ix, cx)),
+            )
+            .child(chevron)
+            .child(
+                div()
+                    .flex_shrink_0()
+                    .text_color(key_color)
+                    .child(if row.depth == 0 {
+                        SharedString::from(format!("#{}", row.key))
+                    } else {
+                        SharedString::from(format!("{}:", row.key))
+                    }),
+            )
+            .child(
+                div()
+                    .flex_1()
+                    .min_w_0()
+                    .truncate()
+                    .text_color(value_color)
+                    .child(row.value.clone()),
+            )
+            .into_any_element()
+    }
+}
+
+impl Focusable for DocTree {
+    fn focus_handle(&self, _: &App) -> FocusHandle {
+        self.focus_handle.clone()
+    }
+}
+
+impl Render for DocTree {
+    fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let view = cx.entity();
+        div()
+            .id("doc-tree")
+            .track_focus(&self.focus_handle)
+            .relative()
+            .size_full()
+            .vertical_scrollbar(&self.scroll)
+            .context_menu(move |menu, _, cx| view.read(cx).build_menu(menu, &view))
+            .child(
+                div()
+                    .size_full()
+                    .font_family(cx.theme().mono_font_family.clone())
+                    .text_size(px(12.))
+                    .child(
+                        uniform_list(
+                            "doc-tree-rows",
+                            self.rows.len(),
+                            cx.processor(|this, range: Range<usize>, _, cx| {
+                                range
+                                    .map(|row_ix| this.render_row(row_ix, cx))
+                                    .collect::<Vec<_>>()
+                            }),
+                        )
+                        .track_scroll(&self.scroll)
+                        .size_full(),
+                    ),
+            )
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use mongodb::bson::doc;
+
+    fn documents() -> Vec<Bson> {
+        vec![
+            Bson::Document(doc! {
+                "_id": 7,
+                "status": "PAID",
+                "customer": { "name": "Ana", "address": { "city": "Bandung" } },
+                "items": [{ "sku": "A-1", "qty": 2 }, { "sku": "B-2", "qty": 1 }],
+                "tags": [],
+            }),
+            Bson::Document(doc! { "name": "no id" }),
+        ]
+    }
+
+    fn labels(rows: &[TreeRow]) -> Vec<String> {
+        rows.iter()
+            .map(|row| format!("{}{} = {}", "  ".repeat(row.depth), row.key, row.value))
+            .collect()
+    }
+
+    fn path(parts: &[&str]) -> String {
+        parts.join(&SEPARATOR.to_string())
+    }
+
+    #[test]
+    fn shows_only_the_document_rows_when_all_are_collapsed() {
+        let rows = flatten(&documents(), 51, &HashSet::new());
+        assert_eq!(labels(&rows), ["51 = _id: 7 · 5 fields", "52 = 1 field"]);
+        assert!(rows.iter().all(|row| row.expandable && !row.expanded));
+    }
+
+    #[test]
+    fn shows_the_fields_of_an_expanded_document() {
+        let expanded = HashSet::from(["0".to_string(), path(&["0", "customer"])]);
+        let rows = flatten(&documents(), 1, &expanded);
+        assert_eq!(
+            labels(&rows),
+            [
+                "1 = _id: 7 · 5 fields",
+                "  _id = 7",
+                "  status = \"PAID\"",
+                "  customer = { 2 fields }",
+                "    name = \"Ana\"",
+                "    address = { 1 field }",
+                "  items = [ 2 items ]",
+                "  tags = [ 0 items ]",
+                "2 = 1 field",
+            ]
+        );
+        let tags = rows.iter().find(|row| row.key == "tags").unwrap();
+        assert!(!tags.expandable);
+        assert_eq!(rows[2].kind, ValueKind::Text);
+        assert_eq!(rows[1].kind, ValueKind::Number);
+    }
+
+    #[test]
+    fn finds_all_containers_for_a_recursive_expansion() {
+        let documents = documents();
+        let mut paths = Vec::new();
+        container_paths(&documents[0], "0", &mut paths);
+        assert_eq!(
+            paths,
+            [
+                "0".to_string(),
+                path(&["0", "customer"]),
+                path(&["0", "customer", "address"]),
+                path(&["0", "items"]),
+                path(&["0", "items", "0"]),
+                path(&["0", "items", "1"]),
+                path(&["0", "tags"]),
+            ]
+        );
+        let rows = flatten(&documents, 1, &paths.into_iter().collect());
+        assert_eq!(rows.len(), 16);
+        assert_eq!(rows.iter().map(|row| row.depth).max(), Some(3));
+    }
+
+    #[test]
+    fn resolves_a_value_and_a_field_path() {
+        let documents = documents();
+        let sku = path(&["0", "items", "1", "sku"]);
+        assert_eq!(resolve(&documents, &sku), Some(&Bson::String("B-2".into())));
+        assert_eq!(field_path(&sku), "items.1.sku");
+        assert_eq!(resolve(&documents, &path(&["0", "items", "5"])), None);
+        assert_eq!(resolve(&documents, &path(&["9"])), None);
+        assert_eq!(value_text(&Bson::String("B-2".into())), "B-2");
+        assert_eq!(value_text(&Bson::Int32(4)), "4");
+    }
+
+    #[test]
+    fn previews_the_special_types() {
+        let id = mongodb::bson::oid::ObjectId::parse_str("65f0c0a1b2c3d4e5f6a7b8c9").unwrap();
+        assert_eq!(preview(&Bson::ObjectId(id)).0, "ObjectId(\"65f0c0a1b2c3d4e5f6a7b8c9\")");
+        assert_eq!(preview(&Bson::Null), ("null".to_string(), ValueKind::Keyword));
+        assert_eq!(preview(&Bson::Boolean(true)).0, "true");
+        let long = preview(&Bson::String("x".repeat(500))).0;
+        assert_eq!(long.chars().count(), MAX_TEXT_CHARS + 1);
+        assert!(long.ends_with('…'));
+        let date = mongodb::bson::DateTime::from_millis(0);
+        assert_eq!(preview(&Bson::DateTime(date)).0, "ISODate(\"1970-01-01T00:00:00Z\")");
+    }
+}

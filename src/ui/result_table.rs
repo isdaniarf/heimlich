@@ -5,8 +5,8 @@ use gpui_kit::component::menu::{PopupMenu, PopupMenuItem};
 use gpui_kit::component::table::{Column, ColumnSort, TableDelegate, TableState};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::{
-    App, ClipboardItem, Context, IntoElement, ParentElement as _, SharedString, Styled as _, Window,
-    div, px,
+    App, ClipboardItem, Context, Div, InteractiveElement as _, IntoElement, Modifiers, MouseButton,
+    MouseDownEvent, ParentElement as _, SharedString, Stateful, Styled as _, Window, div, px,
 };
 
 use crate::db::QueryOutput;
@@ -52,6 +52,7 @@ impl Cell {
 struct Row {
     cells: Vec<Option<Cell>>,
     document: Option<String>,
+    marked: bool,
 }
 
 #[derive(Default)]
@@ -59,6 +60,19 @@ pub struct ResultDelegate {
     names: Vec<SharedString>,
     columns: Vec<Column>,
     rows: Vec<Row>,
+    anchor: Option<usize>,
+}
+
+pub fn json_list(values: Vec<serde_json::Value>) -> Option<String> {
+    serde_json::to_string_pretty(&serde_json::Value::Array(values)).ok()
+}
+
+pub fn copy_label(count: usize, noun: &str) -> String {
+    if count > 1 {
+        format!("Copy {count} {noun}s as JSON List")
+    } else {
+        format!("Copy {noun} as JSON")
+    }
 }
 
 impl ResultDelegate {
@@ -70,8 +84,10 @@ impl ResultDelegate {
             .map(|cells| Row {
                 cells: cells.into_iter().map(|cell| cell.map(Cell::new)).collect(),
                 document: documents.next(),
+                marked: false,
             })
             .collect();
+        self.anchor = None;
         self.names = output.columns.into_iter().map(SharedString::from).collect();
         self.columns = self
             .names
@@ -89,6 +105,70 @@ impl ResultDelegate {
         self.names.clear();
         self.columns.clear();
         self.rows.clear();
+        self.anchor = None;
+    }
+
+    pub fn is_marked(&self, row_ix: usize) -> bool {
+        self.rows.get(row_ix).is_some_and(|row| row.marked)
+    }
+
+    pub fn marked_rows(&self) -> Vec<usize> {
+        (0..self.rows.len())
+            .filter(|row_ix| self.rows[*row_ix].marked)
+            .collect()
+    }
+
+    pub fn marked_count(&self) -> usize {
+        self.rows.iter().filter(|row| row.marked).count()
+    }
+
+    pub fn clear_marks(&mut self) {
+        for row in &mut self.rows {
+            row.marked = false;
+        }
+        self.anchor = None;
+    }
+
+    pub fn mark_only(&mut self, row_ix: usize) {
+        for (index, row) in self.rows.iter_mut().enumerate() {
+            row.marked = index == row_ix;
+        }
+        self.anchor = Some(row_ix);
+    }
+
+    pub fn mark_all(&mut self) {
+        for row in &mut self.rows {
+            row.marked = true;
+        }
+    }
+
+    fn toggle_mark(&mut self, row_ix: usize) {
+        if let Some(row) = self.rows.get_mut(row_ix) {
+            row.marked = !row.marked;
+            self.anchor = Some(row_ix);
+        }
+    }
+
+    fn mark_range(&mut self, row_ix: usize) {
+        let anchor = self.anchor.unwrap_or(row_ix);
+        let range = anchor.min(row_ix)..=anchor.max(row_ix);
+        for (index, row) in self.rows.iter_mut().enumerate() {
+            row.marked = range.contains(&index);
+        }
+        self.anchor = Some(anchor);
+    }
+
+    pub fn click_row(&mut self, row_ix: usize, modifiers: Modifiers) {
+        if row_ix >= self.rows.len() {
+            return;
+        }
+        if modifiers.shift {
+            self.mark_range(row_ix);
+        } else if modifiers.platform {
+            self.toggle_mark(row_ix);
+        } else {
+            self.mark_only(row_ix);
+        }
     }
 
     pub fn is_empty(&self) -> bool {
@@ -108,10 +188,10 @@ impl ResultDelegate {
         (widest as f32 * CHAR_WIDTH + CELL_PADDING).clamp(MIN_COLUMN_WIDTH, MAX_COLUMN_WIDTH)
     }
 
-    pub fn row_json(&self, row_ix: usize) -> Option<String> {
+    fn row_value(&self, row_ix: usize) -> Option<serde_json::Value> {
         let row = self.rows.get(row_ix)?;
         if let Some(document) = &row.document {
-            return Some(document.clone());
+            return serde_json::from_str(document).ok();
         }
         let mut object = serde_json::Map::new();
         for (name, cell) in self.names.iter().zip(&row.cells) {
@@ -121,7 +201,31 @@ impl ResultDelegate {
             };
             object.insert(name.to_string(), value);
         }
-        serde_json::to_string_pretty(&serde_json::Value::Object(object)).ok()
+        Some(serde_json::Value::Object(object))
+    }
+
+    pub fn row_json(&self, row_ix: usize) -> Option<String> {
+        let row = self.rows.get(row_ix)?;
+        if let Some(document) = &row.document {
+            return Some(document.clone());
+        }
+        serde_json::to_string_pretty(&self.row_value(row_ix)?).ok()
+    }
+
+    pub fn rows_json(&self, rows: &[usize]) -> Option<String> {
+        match rows {
+            [] => None,
+            [row_ix] => self.row_json(*row_ix),
+            rows => json_list(rows.iter().filter_map(|row_ix| self.row_value(*row_ix)).collect()),
+        }
+    }
+
+    fn rows_for_menu(&self, row_ix: usize) -> Vec<usize> {
+        if self.is_marked(row_ix) {
+            self.marked_rows()
+        } else {
+            vec![row_ix]
+        }
     }
 
     fn compare(left: Option<&Cell>, right: Option<&Cell>) -> Ordering {
@@ -169,7 +273,43 @@ impl TableDelegate for ResultDelegate {
                 .sort_by(|a, b| Self::compare(cell(b).as_ref(), cell(a).as_ref())),
             ColumnSort::Default => {}
         }
+        self.anchor = None;
         cx.notify();
+    }
+
+    fn render_tr(
+        &mut self,
+        row_ix: usize,
+        _: &mut Window,
+        cx: &mut Context<TableState<Self>>,
+    ) -> Stateful<Div> {
+        let marked = self.is_marked(row_ix);
+        div()
+            .id(("row", row_ix))
+            .when(marked, |row| row.bg(cx.theme().tokens.table_active))
+            .on_mouse_down(
+                MouseButton::Left,
+                cx.listener(move |table, event: &MouseDownEvent, _, cx| {
+                    let plain = !(event.modifiers.shift || event.modifiers.platform);
+                    let delegate = table.delegate_mut();
+                    delegate.click_row(row_ix, event.modifiers);
+                    let primary = if delegate.is_marked(row_ix) {
+                        Some(row_ix)
+                    } else {
+                        delegate.marked_rows().first().copied()
+                    };
+                    if !plain {
+                        match primary {
+                            Some(row) if table.selected_row() != Some(row) => {
+                                table.set_selected_row(row, cx)
+                            }
+                            Some(_) => {}
+                            None => table.clear_selection(cx),
+                        }
+                    }
+                    cx.notify();
+                }),
+            )
     }
 
     fn render_td(
@@ -210,13 +350,104 @@ impl TableDelegate for ResultDelegate {
         _: &mut Window,
         _: &mut Context<TableState<Self>>,
     ) -> PopupMenu {
-        let Some(json) = self.row_json(row_ix) else {
+        let rows = self.rows_for_menu(row_ix);
+        let Some(json) = self.rows_json(&rows) else {
             return menu;
         };
         menu.item(
-            PopupMenuItem::new("Copy Row as JSON").on_click(move |_, _, cx| {
+            PopupMenuItem::new(copy_label(rows.len(), "Row")).on_click(move |_, _, cx| {
                 cx.write_to_clipboard(ClipboardItem::new_string(json.clone()));
             }),
         )
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn delegate() -> ResultDelegate {
+        let mut delegate = ResultDelegate::default();
+        delegate.set_output(QueryOutput {
+            columns: vec!["id".into(), "name".into()],
+            rows: (1..=5)
+                .map(|id| vec![Some(id.to_string()), (id != 3).then(|| format!("n{id}"))])
+                .collect(),
+            ..QueryOutput::default()
+        });
+        delegate
+    }
+
+    fn modifiers(platform: bool, shift: bool) -> Modifiers {
+        Modifiers {
+            platform,
+            shift,
+            ..Modifiers::default()
+        }
+    }
+
+    #[test]
+    fn a_click_marks_one_row() {
+        let mut delegate = delegate();
+        delegate.click_row(1, modifiers(false, false));
+        delegate.click_row(3, modifiers(false, false));
+        assert_eq!(delegate.marked_rows(), [3]);
+        delegate.click_row(9, modifiers(false, false));
+        assert_eq!(delegate.marked_rows(), [3]);
+    }
+
+    #[test]
+    fn a_command_click_adds_and_removes_a_row() {
+        let mut delegate = delegate();
+        delegate.click_row(0, modifiers(false, false));
+        delegate.click_row(2, modifiers(true, false));
+        delegate.click_row(4, modifiers(true, false));
+        assert_eq!(delegate.marked_rows(), [0, 2, 4]);
+        delegate.click_row(2, modifiers(true, false));
+        assert_eq!(delegate.marked_rows(), [0, 4]);
+    }
+
+    #[test]
+    fn a_shift_click_marks_a_range_from_the_anchor() {
+        let mut delegate = delegate();
+        delegate.click_row(3, modifiers(false, false));
+        delegate.click_row(1, modifiers(false, true));
+        assert_eq!(delegate.marked_rows(), [1, 2, 3]);
+        delegate.click_row(4, modifiers(false, true));
+        assert_eq!(delegate.marked_rows(), [3, 4]);
+    }
+
+    #[test]
+    fn copies_one_row_as_an_object_and_many_rows_as_a_list() {
+        let mut delegate = delegate();
+        delegate.click_row(2, modifiers(false, false));
+        let one: serde_json::Value =
+            serde_json::from_str(&delegate.rows_json(&delegate.marked_rows()).unwrap()).unwrap();
+        assert_eq!(one, serde_json::json!({ "id": "3", "name": null }));
+        delegate.mark_all();
+        let many: serde_json::Value =
+            serde_json::from_str(&delegate.rows_json(&delegate.marked_rows()).unwrap()).unwrap();
+        assert_eq!(many.as_array().unwrap().len(), 5);
+        assert_eq!(many[0], serde_json::json!({ "id": "1", "name": "n1" }));
+        delegate.clear_marks();
+        assert_eq!(delegate.rows_json(&delegate.marked_rows()), None);
+    }
+
+    #[test]
+    fn keeps_the_document_text_of_a_mongodb_row() {
+        let mut delegate = ResultDelegate::default();
+        delegate.set_output(QueryOutput {
+            columns: vec!["_id".into()],
+            rows: vec![vec![Some("1".into())], vec![Some("2".into())]],
+            documents: vec!["{\n  \"_id\": 1\n}".into(), "{\n  \"_id\": 2\n}".into()],
+            ..QueryOutput::default()
+        });
+        assert_eq!(delegate.rows_json(&[1]).unwrap(), "{\n  \"_id\": 2\n}");
+        assert_eq!(
+            delegate.rows_json(&[0, 1]).unwrap(),
+            "[\n  {\n    \"_id\": 1\n  },\n  {\n    \"_id\": 2\n  }\n]"
+        );
+        assert_eq!(copy_label(1, "Row"), "Copy Row as JSON");
+        assert_eq!(copy_label(3, "Document"), "Copy 3 Documents as JSON List");
     }
 }

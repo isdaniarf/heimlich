@@ -4,35 +4,95 @@ use std::path::{Path, PathBuf};
 
 use gpui_kit::assets::IconName as Lucide;
 use gpui_kit::component::button::{Button, ButtonVariant, ButtonVariants as _};
+use gpui_kit::component::dialog::DialogFooter;
 use gpui_kit::component::kbd::Kbd;
 use gpui_kit::component::notification::Notification;
 use gpui_kit::component::resizable::{h_resizable, resizable_panel};
 use gpui_kit::component::tab::{Tab, TabBar};
-use gpui_kit::component::{ActiveTheme as _, IconName, Sizable as _, TitleBar, WindowExt as _, h_flex, v_flex};
+use gpui_kit::component::{
+    ActiveTheme as _, IconName, Sizable as _, Theme, ThemeMode, TitleBar, WindowExt as _, h_flex,
+    v_flex,
+};
+use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::{
-    Action, Anchor, AnyElement, AnyWindowHandle, App, AppContext as _, Context, Entity, FocusHandle,
-    Focusable, InteractiveElement as _, IntoElement, Keystroke, ParentElement as _,
-    PathPromptOptions, Render, SharedString, Styled as _, Subscription, WeakEntity, Window, div, px,
+    Action, Anchor, AnyElement, AnyView, AnyWindowHandle, App, AppContext as _, Context, Entity,
+    FocusHandle, Focusable, InteractiveElement as _, IntoElement, ParentElement as _,
+    PathPromptOptions, Render, SharedString, StatefulInteractiveElement as _, Styled as _,
+    Subscription, WeakEntity, Window, div, px,
 };
 
 use crate::actions::{
-    CancelQuery, CloseTab, DisconnectConnection, ExportConnections, ExportConnectionsWithPasswords,
-    Hide, HideOthers, ImportConnections, Minimize, NewConnection, NewQueryTab, NextTab,
-    PreviousTab, Quit, RefreshConnection, RunQuery, SHORTCUTS, SelectTab, ShowShortcuts,
-    ToggleGrouping, ToggleSidebar,
+    self, COMMANDS, CancelQuery, CloseTab, CollapseAll, DisconnectConnection, ExpandAll,
+    ExportConnections, ExportConnectionsWithPasswords, FIXED_SHORTCUTS, Hide, HideOthers,
+    ImportConnections, Minimize, NewConnection, NewQueryTab, NextTab, OpenSettings, PreviousTab,
+    QuickOpen as QuickOpenAction, Quit, RefreshConnection, RunQuery, SelectTab,
+    ShowCollectionInfo, ShowShortcuts, ToggleGrouping, ToggleQueryMode, ToggleResultView,
+    ToggleSidebar, first_keys, key_hint, parse_keys, sections,
 };
-use crate::model::GroupBy;
+use crate::model::{DbKind, GroupBy};
+use crate::prefs::ThemeChoice;
 use crate::state::{AppEvent, AppState, Status};
 use crate::store::Store;
+use crate::ui::collection_tab::{CollectionTab, CollectionTabEvent};
 use crate::ui::connection_form::ConnectionForm;
-use crate::ui::query_tab::{QueryTab, TabTarget};
+use crate::ui::query_tab::{QueryTab, QueryTabEvent, TabTarget};
+use crate::ui::quick_open::{QuickOpen, Target};
+use crate::ui::settings_tab::SettingsTab;
 use crate::ui::sidebar::{Sidebar, SidebarEvent};
 
 const EXPORT_FILE_NAME: &str = "heimlich-connections.json";
 
+enum TabView {
+    Query(Entity<QueryTab>),
+    Collection(Entity<CollectionTab>),
+    Settings(Entity<SettingsTab>),
+}
+
+impl TabView {
+    fn conn_id(&self, cx: &App) -> Option<String> {
+        match self {
+            TabView::Query(tab) => Some(tab.read(cx).conn_id().to_string()),
+            TabView::Collection(tab) => Some(tab.read(cx).conn_id().to_string()),
+            TabView::Settings(_) => None,
+        }
+    }
+
+    fn query(&self) -> Option<&Entity<QueryTab>> {
+        match self {
+            TabView::Query(tab) => Some(tab),
+            _ => None,
+        }
+    }
+
+    fn title(&self, cx: &App) -> SharedString {
+        match self {
+            TabView::Query(tab) => tab.read(cx).title(),
+            TabView::Collection(tab) => tab.read(cx).title(),
+            TabView::Settings(tab) => tab.read(cx).title(),
+        }
+    }
+
+    fn element(&self) -> AnyView {
+        match self {
+            TabView::Query(tab) => tab.clone().into(),
+            TabView::Collection(tab) => tab.clone().into(),
+            TabView::Settings(tab) => tab.clone().into(),
+        }
+    }
+
+    fn focus(&self, window: &mut Window, cx: &mut App) {
+        match self {
+            TabView::Query(tab) => tab.update(cx, |tab, cx| tab.focus_input(window, cx)),
+            TabView::Collection(tab) => tab.focus_handle(cx).focus(window, cx),
+            TabView::Settings(tab) => tab.focus_handle(cx).focus(window, cx),
+        }
+    }
+}
+
 struct TabEntry {
     id: usize,
-    view: Entity<QueryTab>,
+    view: TabView,
+    _subscriptions: Vec<Subscription>,
 }
 
 pub struct Workspace {
@@ -42,6 +102,7 @@ pub struct Workspace {
     active: usize,
     next_tab_id: usize,
     sidebar_visible: bool,
+    applied_theme: ThemeChoice,
     focus_handle: FocusHandle,
     _subscriptions: Vec<Subscription>,
 }
@@ -79,16 +140,34 @@ impl Workspace {
         if let Some(error) = app.read(cx).load_error() {
             show_notification(Notification::error(error), window, cx);
         }
-        Self {
+        let prefs = app.read(cx).prefs().clone();
+        actions::apply_keymap(&prefs.keybindings, cx);
+        let mut this = Self {
             app,
             sidebar,
             tabs: Vec::new(),
             active: 0,
             next_tab_id: 0,
             sidebar_visible: true,
+            applied_theme: prefs.theme,
             focus_handle: cx.focus_handle(),
             _subscriptions: subscriptions,
+        };
+        if prefs.theme != ThemeChoice::System {
+            this.sync_theme(window, cx);
         }
+        this
+    }
+
+    pub fn sync_theme(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let choice = self.app.read(cx).prefs().theme;
+        match choice {
+            ThemeChoice::System => Theme::sync_system_appearance(Some(window), cx),
+            ThemeChoice::Light => Theme::change(ThemeMode::Light, Some(window), cx),
+            ThemeChoice::Dark => Theme::change(ThemeMode::Dark, Some(window), cx),
+        }
+        self.applied_theme = choice;
+        cx.notify();
     }
 
     pub fn register_actions(window: AnyWindowHandle, workspace: &Entity<Self>, cx: &mut App) {
@@ -127,6 +206,13 @@ impl Workspace {
         bind(cx, window, weak.clone(), Self::export_connections);
         bind(cx, window, weak.clone(), Self::export_connections_with_passwords);
         bind(cx, window, weak.clone(), Self::show_shortcuts);
+        bind(cx, window, weak.clone(), Self::open_settings);
+        bind(cx, window, weak.clone(), Self::quick_open);
+        bind(cx, window, weak.clone(), Self::show_collection_info);
+        bind(cx, window, weak.clone(), Self::toggle_query_mode);
+        bind(cx, window, weak.clone(), Self::toggle_result_view);
+        bind(cx, window, weak.clone(), Self::expand_all);
+        bind(cx, window, weak.clone(), Self::collapse_all);
         bind(cx, window, weak, Self::minimize);
         cx.on_action(|_: &Quit, cx| cx.quit());
         cx.on_action(|_: &Hide, cx| cx.hide());
@@ -152,21 +238,48 @@ impl Workspace {
     }
 
     fn active_connection(&self, cx: &App) -> Option<String> {
-        match self.tabs.get(self.active) {
-            Some(tab) => Some(tab.view.read(cx).conn_id().to_string()),
-            None => self.sidebar.read(cx).selected_connection(cx),
-        }
+        self.tabs
+            .get(self.active)
+            .and_then(|tab| tab.view.conn_id(cx))
+            .or_else(|| self.sidebar.read(cx).selected_connection(cx))
+    }
+
+    fn active_query(&self) -> Option<Entity<QueryTab>> {
+        self.tabs.get(self.active)?.view.query().cloned()
+    }
+
+    fn hint(&self, id: &str, cx: &App) -> String {
+        key_hint(id, &self.app.read(cx).prefs().keybindings, cx)
     }
 
     fn activate(&mut self, index: usize, window: &mut Window, cx: &mut Context<Self>) {
         if index >= self.tabs.len() {
             return;
         }
+        if index != self.active
+            && let Some(TabView::Settings(tab)) = self.tabs.get(self.active).map(|tab| &tab.view)
+        {
+            tab.update(cx, |tab, cx| tab.stop_recording(cx));
+        }
         self.active = index;
-        self.tabs[index]
-            .view
-            .update(cx, |tab, cx| tab.focus_input(window, cx));
+        self.tabs[index].view.focus(window, cx);
         cx.notify();
+    }
+
+    fn push_tab(
+        &mut self,
+        view: TabView,
+        subscriptions: Vec<Subscription>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.tabs.push(TabEntry {
+            id: self.next_tab_id,
+            view,
+            _subscriptions: subscriptions,
+        });
+        self.next_tab_id += 1;
+        self.activate(self.tabs.len() - 1, window, cx);
     }
 
     fn open_tab(&mut self, conn_id: &str, target: TabTarget, window: &mut Window, cx: &mut Context<Self>) {
@@ -176,12 +289,83 @@ impl Workspace {
         let app = self.app.clone();
         let conn_id = conn_id.to_string();
         let view = cx.new(|cx| QueryTab::new(app, conn_id, kind, target, window, cx));
-        self.tabs.push(TabEntry {
-            id: self.next_tab_id,
-            view,
+        let subscriptions = vec![
+            cx.observe(&view, |_, _, cx| cx.notify()),
+            cx.subscribe_in(&view, window, Self::on_query_tab_event),
+        ];
+        self.push_tab(TabView::Query(view), subscriptions, window, cx);
+    }
+
+    fn on_query_tab_event(
+        &mut self,
+        tab: &Entity<QueryTab>,
+        event: &QueryTabEvent,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let QueryTabEvent::CollectionInfo {
+            database,
+            collection,
+        } = event;
+        let conn_id = tab.read(cx).conn_id().to_string();
+        self.open_collection_info(&conn_id, database, collection, window, cx);
+    }
+
+    fn open_collection_info(
+        &mut self,
+        conn_id: &str,
+        database: &str,
+        collection: &str,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let kind = self.app.read(cx).connection(conn_id).map(|config| config.kind);
+        if kind != Some(DbKind::Mongodb) {
+            self.notify_user(
+                "The collection information is available for MongoDB only.",
+                true,
+                window,
+                cx,
+            );
+            return;
+        }
+        let existing = self.tabs.iter().position(|tab| match &tab.view {
+            TabView::Collection(tab) => {
+                let tab = tab.read(cx);
+                tab.conn_id() == conn_id && tab.shows(database, collection)
+            }
+            _ => false,
         });
-        self.next_tab_id += 1;
-        self.activate(self.tabs.len() - 1, window, cx);
+        if let Some(index) = existing {
+            self.activate(index, window, cx);
+            return;
+        }
+        let app = self.app.clone();
+        let (conn_id, database, collection) =
+            (conn_id.to_string(), database.to_string(), collection.to_string());
+        let view = cx.new(|cx| CollectionTab::new(app, conn_id, database, collection, window, cx));
+        let subscriptions = vec![cx.subscribe_in(&view, window, Self::on_collection_tab_event)];
+        self.push_tab(TabView::Collection(view), subscriptions, window, cx);
+    }
+
+    fn on_collection_tab_event(
+        &mut self,
+        tab: &Entity<CollectionTab>,
+        event: &CollectionTabEvent,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let CollectionTabEvent::OpenDocuments = event;
+        let (conn_id, database, collection) = {
+            let tab = tab.read(cx);
+            let (database, collection) = tab.target();
+            (tab.conn_id().to_string(), database.to_string(), collection.to_string())
+        };
+        self.open_object(&conn_id, &database, &collection, window, cx);
+    }
+
+    pub fn open_target(&mut self, target: &Target, window: &mut Window, cx: &mut Context<Self>) {
+        self.open_object(&target.conn_id, &target.namespace, &target.name, window, cx);
     }
 
     fn close_tab(&mut self, index: usize, window: &mut Window, cx: &mut Context<Self>) {
@@ -189,7 +373,11 @@ impl Workspace {
             return;
         }
         let tab = self.tabs.remove(index);
-        tab.view.update(cx, |tab, cx| tab.cancel(cx));
+        match &tab.view {
+            TabView::Query(tab) => tab.update(cx, |tab, cx| tab.cancel(cx)),
+            TabView::Settings(tab) => tab.update(cx, |tab, cx| tab.stop_recording(cx)),
+            TabView::Collection(_) => {}
+        }
         if self.active > index || self.active >= self.tabs.len() {
             self.active = self.active.saturating_sub(1);
         }
@@ -210,20 +398,21 @@ impl Workspace {
         cx: &mut Context<Self>,
     ) {
         let existing = self.tabs.iter().position(|tab| {
-            let tab = tab.view.read(cx);
-            tab.conn_id() == conn_id && tab.shows_object(namespace, name, cx)
+            tab.view.query().is_some_and(|tab| {
+                let tab = tab.read(cx);
+                tab.conn_id() == conn_id && tab.shows_object(namespace, name, cx)
+            })
         });
         if let Some(index) = existing {
             self.activate(index, window, cx);
             return;
         }
-        let reusable = self.tabs.get(self.active).filter(|tab| {
-            let tab = tab.view.read(cx);
+        let reusable = self.active_query().filter(|tab| {
+            let tab = tab.read(cx);
             tab.conn_id() == conn_id && tab.is_pristine(cx)
         });
         if let Some(tab) = reusable {
-            tab.view
-                .update(cx, |tab, cx| tab.open_object(namespace, name, window, cx));
+            tab.update(cx, |tab, cx| tab.open_object(namespace, name, window, cx));
             cx.notify();
             return;
         }
@@ -245,7 +434,7 @@ impl Workspace {
             SidebarEvent::NewConnection => ConnectionForm::open(self.app.clone(), None, window, cx),
             SidebarEvent::OpenConnection(conn_id) => {
                 self.app.update(cx, |app, cx| app.connect(conn_id, cx));
-                let belongs = |tab: &TabEntry| tab.view.read(cx).conn_id() == conn_id;
+                let belongs = |tab: &TabEntry| tab.view.conn_id(cx).as_ref() == Some(conn_id);
                 if self.tabs.get(self.active).is_some_and(belongs) {
                     return;
                 }
@@ -263,6 +452,11 @@ impl Workspace {
                 namespace,
                 name,
             } => self.open_object(conn_id, namespace, name, window, cx),
+            SidebarEvent::CollectionInfo {
+                conn_id,
+                namespace,
+                name,
+            } => self.open_collection_info(conn_id, namespace, name, window, cx),
             SidebarEvent::Edit(conn_id) => {
                 ConnectionForm::open(self.app.clone(), Some(conn_id.clone()), window, cx)
             }
@@ -320,8 +514,8 @@ impl Workspace {
                 let mut index = 0;
                 let mut removed = false;
                 while index < self.tabs.len() {
-                    let conn_id = self.tabs[index].view.read(cx).conn_id().to_string();
-                    if app.connection(&conn_id).is_none() {
+                    let conn_id = self.tabs[index].view.conn_id(cx);
+                    if conn_id.is_some_and(|conn_id| app.connection(&conn_id).is_none()) {
                         self.tabs.remove(index);
                         removed = true;
                         if self.active > index {
@@ -336,6 +530,15 @@ impl Workspace {
                 }
             }
             AppEvent::SessionChanged(_) => {}
+            AppEvent::KeymapChanged => {
+                let overrides = app.read(cx).prefs().keybindings.clone();
+                actions::apply_keymap(&overrides, cx);
+            }
+            AppEvent::PreferencesChanged => {
+                if app.read(cx).prefs().theme != self.applied_theme {
+                    self.sync_theme(window, cx);
+                }
+            }
         }
         cx.notify();
     }
@@ -399,14 +602,89 @@ impl Workspace {
     }
 
     fn run_query(&mut self, _: &RunQuery, window: &mut Window, cx: &mut Context<Self>) {
-        if let Some(tab) = self.tabs.get(self.active) {
-            tab.view.update(cx, |tab, cx| tab.run(window, cx));
+        if let Some(tab) = self.active_query() {
+            tab.update(cx, |tab, cx| tab.run(window, cx));
         }
     }
 
     fn cancel_query(&mut self, _: &CancelQuery, _: &mut Window, cx: &mut Context<Self>) {
-        if let Some(tab) = self.tabs.get(self.active) {
-            tab.view.update(cx, |tab, cx| tab.cancel(cx));
+        if let Some(tab) = self.active_query() {
+            tab.update(cx, |tab, cx| tab.cancel(cx));
+        }
+    }
+
+    fn with_mongo_tab(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+        action: impl FnOnce(&mut QueryTab, &mut Window, &mut Context<QueryTab>) -> bool,
+    ) {
+        let done = self
+            .active_query()
+            .is_some_and(|tab| tab.update(cx, |tab, cx| action(tab, window, cx)));
+        if !done {
+            self.notify_user("This command needs a MongoDB query tab.", true, window, cx);
+        }
+    }
+
+    fn toggle_query_mode(&mut self, _: &ToggleQueryMode, window: &mut Window, cx: &mut Context<Self>) {
+        self.with_mongo_tab(window, cx, |tab, window, cx| tab.toggle_query_mode(window, cx));
+    }
+
+    fn toggle_result_view(&mut self, _: &ToggleResultView, window: &mut Window, cx: &mut Context<Self>) {
+        self.with_mongo_tab(window, cx, |tab, _, cx| tab.toggle_result_view(cx));
+    }
+
+    fn expand_all(&mut self, _: &ExpandAll, window: &mut Window, cx: &mut Context<Self>) {
+        self.with_mongo_tab(window, cx, |tab, _, cx| tab.expand_all(true, cx));
+    }
+
+    fn collapse_all(&mut self, _: &CollapseAll, window: &mut Window, cx: &mut Context<Self>) {
+        self.with_mongo_tab(window, cx, |tab, _, cx| tab.expand_all(false, cx));
+    }
+
+    fn open_settings(&mut self, _: &OpenSettings, window: &mut Window, cx: &mut Context<Self>) {
+        let existing = self
+            .tabs
+            .iter()
+            .position(|tab| matches!(tab.view, TabView::Settings(_)));
+        if let Some(index) = existing {
+            self.activate(index, window, cx);
+            return;
+        }
+        let app = self.app.clone();
+        let view = cx.new(|cx| SettingsTab::new(app, window, cx));
+        self.push_tab(TabView::Settings(view), Vec::new(), window, cx);
+    }
+
+    fn quick_open(&mut self, _: &QuickOpenAction, window: &mut Window, cx: &mut Context<Self>) {
+        if window.has_active_dialog(cx) {
+            return;
+        }
+        QuickOpen::open(self.app.clone(), cx.entity().downgrade(), window, cx);
+    }
+
+    fn show_collection_info(
+        &mut self,
+        _: &ShowCollectionInfo,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let from_tab = match self.tabs.get(self.active).map(|tab| &tab.view) {
+            Some(TabView::Collection(_)) => return,
+            Some(TabView::Query(tab)) => {
+                let tab = tab.read(cx);
+                tab.collection_target(cx)
+                    .map(|(database, collection)| (tab.conn_id().to_string(), database, collection))
+            }
+            _ => None,
+        };
+        let target = from_tab.or_else(|| self.sidebar.read(cx).selected_object(cx));
+        match target {
+            Some((conn_id, database, collection)) => {
+                self.open_collection_info(&conn_id, &database, &collection, window, cx)
+            }
+            None => self.notify_user("Select a MongoDB collection first.", true, window, cx),
         }
     }
 
@@ -554,20 +832,79 @@ impl Workspace {
     }
 
     fn show_shortcuts(&mut self, _: &ShowShortcuts, window: &mut Window, cx: &mut Context<Self>) {
-        window.open_dialog(cx, |dialog, _, cx| {
+        if window.has_active_dialog(cx) {
+            return;
+        }
+        let overrides = self.app.read(cx).prefs().keybindings.clone();
+        window.open_dialog(cx, move |dialog, _, cx| {
             let border = cx.theme().border;
-            dialog.title("Keyboard Shortcuts").w(px(420.)).child(
-                v_flex().children(SHORTCUTS.iter().map(|shortcut| {
-                    h_flex()
-                        .justify_between()
-                        .py_1p5()
-                        .border_b_1()
-                        .border_color(border)
-                        .text_sm()
-                        .child(shortcut.label)
-                        .children(Keystroke::parse(shortcut.keys).ok().map(Kbd::new))
-                })),
-            )
+            let muted = cx.theme().muted_foreground;
+            let row = |label: &'static str, keys: Vec<String>| {
+                let keys: Vec<Kbd> = keys
+                    .iter()
+                    .filter_map(|keys| parse_keys(keys, cx))
+                    .map(Kbd::new)
+                    .collect();
+                h_flex()
+                    .justify_between()
+                    .gap_3()
+                    .py_1()
+                    .border_b_1()
+                    .border_color(border)
+                    .text_sm()
+                    .child(label)
+                    .map(|row| {
+                        if keys.is_empty() {
+                            row.child(div().text_xs().text_color(muted).child("No shortcut"))
+                        } else {
+                            row.child(h_flex().gap_1().children(keys))
+                        }
+                    })
+                    .into_any_element()
+            };
+            let heading = |title: &'static str| {
+                div()
+                    .pt_3()
+                    .pb_1()
+                    .text_xs()
+                    .font_weight(gpui_kit::FontWeight::SEMIBOLD)
+                    .text_color(muted)
+                    .child(title)
+                    .into_any_element()
+            };
+            let mut rows = Vec::new();
+            for section in sections() {
+                rows.push(heading(section));
+                for command in COMMANDS.iter().filter(|command| command.section == section) {
+                    rows.push(row(command.label, command.keys(&overrides)));
+                }
+            }
+            rows.push(heading("Other"));
+            for (keys, label) in FIXED_SHORTCUTS {
+                rows.push(row(label, vec![keys.to_string()]));
+            }
+            dialog
+                .title("Keyboard Shortcuts")
+                .w(px(500.))
+                .child(
+                    v_flex()
+                        .id("shortcut-list")
+                        .max_h(px(480.))
+                        .overflow_y_scroll()
+                        .pr_2()
+                        .children(rows),
+                )
+                .footer(
+                    DialogFooter::new().child(
+                        Button::new("change-shortcuts")
+                            .outline()
+                            .label("Change Shortcuts…")
+                            .on_click(|_, window, cx| {
+                                window.close_dialog(cx);
+                                window.dispatch_action(Box::new(OpenSettings), cx);
+                            }),
+                    ),
+                )
         });
     }
 
@@ -577,14 +914,18 @@ impl Workspace {
             .tabs
             .iter()
             .map(|entry| {
-                let view = entry.view.read(cx);
-                let connection = app
-                    .connection(view.conn_id())
-                    .map(|config| config.name.clone())
-                    .unwrap_or_default();
+                let title = entry.view.title(cx);
+                let connection = entry
+                    .view
+                    .conn_id(cx)
+                    .and_then(|conn_id| app.connection(&conn_id).map(|config| config.name.clone()));
+                let label = match connection {
+                    Some(connection) => format!("{title} · {connection}"),
+                    None => title.to_string(),
+                };
                 let tab_id = entry.id;
                 Tab::new()
-                    .label(format!("{} · {connection}", view.title()))
+                    .label(label)
                     .suffix(
                         Button::new(("close-tab", tab_id))
                             .ghost()
@@ -610,13 +951,14 @@ impl Workspace {
     }
 
     fn render_empty(&self, cx: &mut Context<Self>) -> AnyElement {
-        let hint = |keys: &'static str, label: &'static str| {
+        let overrides = &self.app.read(cx).prefs().keybindings;
+        let hint = |id: &'static str, label: &'static str| {
             h_flex()
                 .gap_3()
                 .justify_between()
-                .w(px(280.))
+                .w(px(300.))
                 .child(label)
-                .children(Keystroke::parse(keys).ok().map(Kbd::new))
+                .children(first_keys(id, overrides, cx).map(Kbd::new))
         };
         v_flex()
             .size_full()
@@ -633,10 +975,11 @@ impl Workspace {
                     .child("Heimlich"),
             )
             .child(div().pb_2().child("Select a connection in the sidebar to open it."))
-            .child(hint("cmd-n", "New connection"))
-            .child(hint("cmd-t", "New query tab"))
-            .child(hint("cmd-b", "Show or hide the sidebar"))
-            .child(hint("cmd-/", "All keyboard shortcuts"))
+            .child(hint("new_connection", "New connection"))
+            .child(hint("new_query_tab", "New query tab"))
+            .child(hint("quick_open", "Go to a collection or a table"))
+            .child(hint("open_settings", "Settings"))
+            .child(hint("show_shortcuts", "All keyboard shortcuts"))
             .into_any_element()
     }
 }
@@ -653,7 +996,7 @@ impl Render for Workspace {
             Some(tab) => v_flex()
                 .size_full()
                 .child(self.render_tabs(cx))
-                .child(div().flex_1().min_h_0().child(tab.view.clone()))
+                .child(div().flex_1().min_h_0().child(tab.view.element()))
                 .into_any_element(),
             None => self.render_empty(cx),
         };
@@ -679,13 +1022,18 @@ impl Render for Workspace {
             .child(
                 TitleBar::new().child(
                     h_flex()
+                        .w_full()
+                        .pr_2()
                         .gap_2()
                         .child(
                             Button::new("toggle-sidebar")
                                 .ghost()
                                 .xsmall()
                                 .icon(Lucide::PanelLeft)
-                                .tooltip("Show or hide the sidebar (⌘B)")
+                                .tooltip(format!(
+                                    "Show or hide the sidebar{}",
+                                    self.hint("toggle_sidebar", cx)
+                                ))
                                 .on_click(cx.listener(|this, _, _, cx| {
                                     this.sidebar_visible = !this.sidebar_visible;
                                     cx.notify();
@@ -696,6 +1044,30 @@ impl Render for Workspace {
                                 .text_sm()
                                 .font_weight(gpui_kit::FontWeight::MEDIUM)
                                 .child("Heimlich"),
+                        )
+                        .child(div().flex_1())
+                        .child(
+                            Button::new("quick-open")
+                                .ghost()
+                                .xsmall()
+                                .icon(IconName::Search)
+                                .tooltip(format!(
+                                    "Go to a collection or a table{}",
+                                    self.hint("quick_open", cx)
+                                ))
+                                .on_click(cx.listener(|this, _, window, cx| {
+                                    this.quick_open(&QuickOpenAction, window, cx);
+                                })),
+                        )
+                        .child(
+                            Button::new("open-settings")
+                                .ghost()
+                                .xsmall()
+                                .icon(IconName::Settings)
+                                .tooltip(format!("Settings{}", self.hint("open_settings", cx)))
+                                .on_click(cx.listener(|this, _, window, cx| {
+                                    this.open_settings(&OpenSettings, window, cx);
+                                })),
                         ),
                 ),
             )

@@ -8,6 +8,7 @@ use gpui_kit::{Context, EventEmitter, SharedString, Task};
 
 use crate::db::{self, DbError, DbObject, Namespace, Session};
 use crate::model::{ConnectionConfig, ConnectionDraft, DbKind, GroupBy, UNCATEGORIZED};
+use crate::prefs::Preferences;
 use crate::store::{Store, StoreData, export_connections, parse_import};
 
 const HEALTH_INTERVAL: Duration = Duration::from_secs(4);
@@ -39,6 +40,8 @@ pub enum AppEvent {
     SessionChanged(String),
     ConnectionLost(String),
     Reconnected(String),
+    PreferencesChanged,
+    KeymapChanged,
     Notice { text: SharedString, error: bool },
 }
 
@@ -65,6 +68,7 @@ struct SessionEntry {
     namespaces: Vec<Namespace>,
     namespaces_loaded: bool,
     loading: HashSet<String>,
+    fields: HashMap<String, Arc<Vec<String>>>,
     epoch: u64,
     ping_failures: u8,
     ping_in_flight: bool,
@@ -79,6 +83,7 @@ impl Default for SessionEntry {
             namespaces: Vec::new(),
             namespaces_loaded: false,
             loading: HashSet::new(),
+            fields: HashMap::new(),
             epoch: 0,
             ping_failures: 0,
             ping_in_flight: false,
@@ -91,6 +96,7 @@ pub struct AppState {
     store: Store,
     connections: Vec<ConnectionConfig>,
     group_by: GroupBy,
+    prefs: Preferences,
     sessions: HashMap<String, SessionEntry>,
     load_error: Option<SharedString>,
     _health: Task<()>,
@@ -126,9 +132,16 @@ fn backoff(attempt: u32) -> Duration {
 
 impl AppState {
     pub fn new(store: Store, cx: &mut Context<Self>) -> Self {
-        let (data, load_error) = match store.load() {
+        let (data, mut load_error) = match store.load() {
             Ok(data) => (data, None),
             Err(error) => (StoreData::default(), Some(format!("{error:#}").into())),
+        };
+        let prefs = match store.load_preferences() {
+            Ok(prefs) => prefs,
+            Err(error) => {
+                load_error.get_or_insert_with(|| format!("{error:#}").into());
+                Preferences::default()
+            }
         };
         let health = cx.spawn(async move |this, cx| {
             loop {
@@ -142,6 +155,7 @@ impl AppState {
             store,
             connections: data.connections,
             group_by: data.group_by,
+            prefs,
             sessions: HashMap::new(),
             load_error,
             _health: health,
@@ -162,6 +176,65 @@ impl AppState {
 
     pub fn group_by(&self) -> GroupBy {
         self.group_by
+    }
+
+    pub fn prefs(&self) -> &Preferences {
+        &self.prefs
+    }
+
+    pub fn update_prefs(&mut self, change: impl FnOnce(&mut Preferences), cx: &mut Context<Self>) {
+        let mut next = self.prefs.clone();
+        change(&mut next);
+        let next = next.normalized();
+        if next == self.prefs {
+            return;
+        }
+        let keymap_changed = next.keybindings != self.prefs.keybindings;
+        self.prefs = next;
+        if let Err(error) = self.store.save_preferences(&self.prefs) {
+            self.notice(format!("The settings were not saved. {error:#}"), true, cx);
+        }
+        if keymap_changed {
+            cx.emit(AppEvent::KeymapChanged);
+        }
+        cx.emit(AppEvent::PreferencesChanged);
+        cx.notify();
+    }
+
+    pub fn fields(&self, id: &str, namespace: &str, collection: &str) -> Option<Arc<Vec<String>>> {
+        self.sessions
+            .get(id)?
+            .fields
+            .get(&format!("{namespace}.{collection}"))
+            .cloned()
+    }
+
+    pub fn set_fields(&mut self, id: &str, namespace: &str, collection: &str, fields: Vec<String>) {
+        if let Some(entry) = self.sessions.get_mut(id) {
+            entry
+                .fields
+                .insert(format!("{namespace}.{collection}"), Arc::new(fields));
+        }
+    }
+
+    pub fn load_all_objects(&mut self, id: &str, cx: &mut Context<Self>) {
+        let pending: Vec<String> = self
+            .namespaces(id)
+            .iter()
+            .filter(|namespace| namespace.objects.is_none())
+            .map(|namespace| namespace.name.clone())
+            .collect();
+        for namespace in pending {
+            self.load_objects(id, &namespace, false, cx);
+        }
+    }
+
+    pub fn open_connections(&self) -> Vec<String> {
+        self.connections
+            .iter()
+            .filter(|config| self.status(&config.id) == Status::Connected)
+            .map(|config| config.id.clone())
+            .collect()
     }
 
     pub fn categories(&self) -> Vec<String> {
@@ -253,7 +326,7 @@ impl AppState {
         })
     }
 
-    fn notice(&self, text: impl Into<SharedString>, error: bool, cx: &mut Context<Self>) {
+    pub fn notice(&self, text: impl Into<SharedString>, error: bool, cx: &mut Context<Self>) {
         cx.emit(AppEvent::Notice {
             text: text.into(),
             error,
@@ -393,6 +466,7 @@ impl AppState {
         entry.namespaces.clear();
         entry.namespaces_loaded = false;
         entry.loading.clear();
+        entry.fields.clear();
         entry.ping_failures = 0;
         let epoch = entry.epoch;
         let store = self.store.clone();
@@ -616,6 +690,7 @@ impl AppState {
         let Some(session) = entry.session.clone().filter(|_| entry.status == Status::Connected) else {
             return;
         };
+        entry.fields.clear();
         let epoch = entry.epoch;
         let key = id.to_string();
         cx.spawn(async move |this, cx| {

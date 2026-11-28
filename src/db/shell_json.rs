@@ -5,13 +5,61 @@ pub fn parse_document(text: &str) -> Result<Document, String> {
     if text.is_empty() {
         return Ok(Document::new());
     }
-    let json = expand_helpers(text)?;
-    let value: serde_json::Value =
-        json5::from_str(&json).map_err(|error| format!("The query is not valid: {error}"))?;
-    match Bson::try_from(value).map_err(|error| format!("The query is not valid: {error}"))? {
+    match parse_value(text)? {
         Bson::Document(document) => Ok(document),
         _ => Err("The query must be a document, for example { status: \"ACTIVE\" }.".into()),
     }
+}
+
+pub fn parse_value(text: &str) -> Result<Bson, String> {
+    let json = expand_helpers(text.trim())?;
+    let value: serde_json::Value =
+        json5::from_str(&json).map_err(|error| format!("The query is not valid: {error}"))?;
+    Bson::try_from(value).map_err(|error| format!("The query is not valid: {error}"))
+}
+
+pub fn regex_end(chars: &[char], start: usize) -> Option<usize> {
+    let mut index = start + 1;
+    let mut in_class = false;
+    while index < chars.len() {
+        match chars[index] {
+            '\\' => index += 1,
+            '\n' => return None,
+            '[' => in_class = true,
+            ']' => in_class = false,
+            '/' if !in_class => {
+                let mut end = index + 1;
+                while end < chars.len() && chars[end].is_ascii_alphabetic() {
+                    end += 1;
+                }
+                return Some(end);
+            }
+            _ => {}
+        }
+        index += 1;
+    }
+    None
+}
+
+pub fn starts_regex(chars: &[char], index: usize, previous: Option<char>) -> bool {
+    chars[index] == '/'
+        && !matches!(chars.get(index + 1), Some('/') | Some('*') | None)
+        && matches!(previous, None | Some(':') | Some(',') | Some('[') | Some('('))
+}
+
+fn regex_json(chars: &[char], start: usize, end: usize) -> String {
+    let close = (start + 1..end)
+        .rev()
+        .find(|&index| chars[index] == '/')
+        .unwrap_or(end);
+    let pattern: String = chars[start + 1..close].iter().collect();
+    let options: String = chars[close + 1..end].iter().collect();
+    let quoted = |text: &str| serde_json::to_string(text).unwrap_or_default();
+    format!(
+        "{{\"$regularExpression\":{{\"pattern\":{},\"options\":{}}}}}",
+        quoted(&pattern),
+        quoted(&options)
+    )
 }
 
 fn is_identifier_start(c: char) -> bool {
@@ -107,19 +155,33 @@ fn expand_helpers(text: &str) -> Result<String, String> {
     let chars: Vec<char> = text.chars().collect();
     let mut output = String::with_capacity(text.len());
     let mut index = 0;
+    let mut previous: Option<char> = None;
     while index < chars.len() {
         let c = chars[index];
         if c == '"' || c == '\'' {
             let end = string_end(&chars, index)?.min(chars.len());
             output.extend(&chars[index..end]);
             index = end;
+            previous = Some(c);
+            continue;
+        }
+        if starts_regex(&chars, index, previous)
+            && let Some(end) = regex_end(&chars, index)
+        {
+            output.push_str(&regex_json(&chars, index, end));
+            index = end;
+            previous = Some('}');
             continue;
         }
         if !is_identifier_start(c) {
             output.push(c);
             index += 1;
+            if !c.is_whitespace() {
+                previous = Some(c);
+            }
             continue;
         }
+        previous = Some(c);
         let mut end = index;
         while end < chars.len() && is_identifier_part(chars[end]) {
             end += 1;
@@ -197,6 +259,37 @@ mod tests {
     fn leaves_helper_names_inside_strings_alone() {
         let document = parse_document(r#"{ note: "ObjectId(\"x\") and new Date()", new: 1 }"#).unwrap();
         assert_eq!(document, doc! {"note": "ObjectId(\"x\") and new Date()", "new": 1});
+    }
+
+    #[test]
+    fn expands_regex_literals() {
+        let document = parse_document(r#"{ name: /^ab\/c[/]d/i, tags: [/x/, "a/b/c"], ratio: 4 }"#).unwrap();
+        let regex = |pattern: &str, options: &str| {
+            Bson::RegularExpression(mongodb::bson::Regex {
+                pattern: pattern.to_string(),
+                options: options.to_string(),
+            })
+        };
+        assert_eq!(document.get("name"), Some(&regex(r"^ab\/c[/]d", "i")));
+        assert_eq!(
+            document.get_array("tags").unwrap(),
+            &vec![regex("x", ""), Bson::String("a/b/c".into())]
+        );
+        assert_eq!(document.get("ratio"), Some(&Bson::Int32(4)));
+    }
+
+    #[test]
+    fn parses_values_that_are_not_documents() {
+        assert_eq!(parse_value("'status'").unwrap(), Bson::String("status".into()));
+        assert_eq!(parse_value("25").unwrap(), Bson::Int32(25));
+        assert_eq!(
+            parse_value("[{ a: 1 }, { b: ObjectId('65f0c0a1b2c3d4e5f6a7b8c9') }]")
+                .unwrap()
+                .as_array()
+                .unwrap()
+                .len(),
+            2
+        );
     }
 
     #[test]

@@ -62,22 +62,36 @@ impl Driver {
     }
 
     fn click(&mut self, position: Point<Pixels>, button: MouseButton, click_count: usize) {
+        self.click_with(position, button, click_count, Modifiers::default());
+    }
+
+    fn click_with(
+        &mut self,
+        position: Point<Pixels>,
+        button: MouseButton,
+        click_count: usize,
+        modifiers: Modifiers,
+    ) {
         self.move_to(position);
         for count in 1..=click_count {
             self.event(PlatformInput::MouseDown(MouseDownEvent {
                 button,
                 position,
-                modifiers: Modifiers::default(),
+                modifiers,
                 click_count: count,
                 first_mouse: false,
             }));
             self.event(PlatformInput::MouseUp(MouseUpEvent {
                 button,
                 position,
-                modifiers: Modifiers::default(),
+                modifiers,
                 click_count: count,
             }));
         }
+    }
+
+    fn clipboard_text(&mut self) -> Option<String> {
+        self.cx.update(|cx| cx.read_from_clipboard().and_then(|item| item.text()))
     }
 
     fn scroll(&mut self, position: Point<Pixels>, delta_y: f32) {
@@ -117,6 +131,13 @@ impl Driver {
             "click" => self.click(position(), MouseButton::Left, 1),
             "dclick" => self.click(position(), MouseButton::Left, 2),
             "rclick" => self.click(position(), MouseButton::Right, 1),
+            "cmdclick" => self.click_with(position(), MouseButton::Left, 1, Modifiers::command()),
+            "shiftclick" => self.click_with(position(), MouseButton::Left, 1, Modifiers::shift()),
+            "altclick" => self.click_with(position(), MouseButton::Left, 1, Modifiers::alt()),
+            "clip" => match self.clipboard_text() {
+                Some(text) => println!("clip:\n{text}"),
+                None => println!("clip: no text"),
+            },
             "scroll" => self.scroll(position(), numbers[2]),
             "key" => {
                 for keys in rest.split_whitespace() {
@@ -230,8 +251,12 @@ fn main() {
         fake_postgres: None,
     };
     driver.settle();
+    let saved_clipboard = driver.cx.update(|cx| cx.read_from_clipboard());
     for line in script.lines() {
         println!("> {line}");
         driver.run_line(line);
+    }
+    if let Some(item) = saved_clipboard {
+        driver.cx.update(|cx| cx.write_to_clipboard(item));
     }
 }

@@ -13,6 +13,7 @@ use gpui_kit::{
     SharedString, Styled as _, Subscription, Window, div, px,
 };
 
+use crate::actions::key_hint;
 use crate::db::ObjectKind;
 use crate::model::{DbKind, GroupBy};
 use crate::state::{AppEvent, AppState, Status};
@@ -26,6 +27,11 @@ pub enum SidebarEvent {
     OpenConnection(String),
     NewQueryTab(String),
     OpenObject {
+        conn_id: String,
+        namespace: String,
+        name: String,
+    },
+    CollectionInfo {
         conn_id: String,
         namespace: String,
         name: String,
@@ -108,10 +114,27 @@ impl Sidebar {
         }
     }
 
+    pub fn selected_object(&self, cx: &gpui_kit::App) -> Option<(String, String, String)> {
+        let id = self.tree.read(cx).selected_item()?.id.clone();
+        match self.nodes.get(&id)? {
+            Node::Object {
+                conn_id,
+                namespace,
+                name,
+                ..
+            } => Some((conn_id.clone(), namespace.clone(), name.clone())),
+            _ => None,
+        }
+    }
+
     fn on_app_event(&mut self, _: Entity<AppState>, event: &AppEvent, cx: &mut Context<Self>) {
         match event {
             AppEvent::ConnectionsChanged | AppEvent::SessionChanged(_) => self.rebuild(cx),
-            AppEvent::ConnectionLost(_) | AppEvent::Reconnected(_) | AppEvent::Notice { .. } => {}
+            AppEvent::KeymapChanged => cx.notify(),
+            AppEvent::ConnectionLost(_)
+            | AppEvent::Reconnected(_)
+            | AppEvent::PreferencesChanged
+            | AppEvent::Notice { .. } => {}
         }
     }
 
@@ -381,14 +404,31 @@ impl Sidebar {
                 namespace,
                 name,
                 ..
-            }) => menu.item(item(
-                "Open",
-                SidebarEvent::OpenObject {
-                    conn_id: conn_id.clone(),
-                    namespace: namespace.clone(),
-                    name: name.clone(),
-                },
-            )),
+            }) => {
+                let is_mongo = self
+                    .app
+                    .read(cx)
+                    .connection(conn_id)
+                    .is_some_and(|config| config.kind == DbKind::Mongodb);
+                menu.item(item(
+                    "Open",
+                    SidebarEvent::OpenObject {
+                        conn_id: conn_id.clone(),
+                        namespace: namespace.clone(),
+                        name: name.clone(),
+                    },
+                ))
+                .when(is_mongo, |menu| {
+                    menu.item(item(
+                        "Indexes and Collection Information",
+                        SidebarEvent::CollectionInfo {
+                            conn_id: conn_id.clone(),
+                            namespace: namespace.clone(),
+                            name: name.clone(),
+                        },
+                    ))
+                })
+            }
             _ => menu,
         }
     }
@@ -409,9 +449,17 @@ impl Render for Sidebar {
         let view = cx.entity();
         let group_by = self.app.read(cx).group_by();
         let is_empty = self.app.read(cx).connections().is_empty();
+        let overrides = &self.app.read(cx).prefs().keybindings;
+        let grouping_keys = key_hint("toggle_grouping", overrides, cx);
+        let new_connection_tooltip =
+            format!("New connection{}", key_hint("new_connection", overrides, cx));
         let grouping_tooltip = match group_by {
-            GroupBy::Kind => "Grouped by database type. Click to group by category (⇧⌘G)",
-            GroupBy::Category => "Grouped by category. Click to group by database type (⇧⌘G)",
+            GroupBy::Kind => {
+                format!("Grouped by database type. Click to group by category{grouping_keys}")
+            }
+            GroupBy::Category => {
+                format!("Grouped by category. Click to group by database type{grouping_keys}")
+            }
         };
         let header = h_flex()
             .h_9()
@@ -445,7 +493,7 @@ impl Render for Sidebar {
                             .ghost()
                             .xsmall()
                             .icon(IconName::Plus)
-                            .tooltip("New connection (⌘N)")
+                            .tooltip(new_connection_tooltip)
                             .on_click(cx.listener(|_, _, _, cx| cx.emit(SidebarEvent::NewConnection))),
                     ),
             );

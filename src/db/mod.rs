@@ -1,4 +1,5 @@
 pub mod mongo;
+pub mod mongo_shell;
 pub mod postgres;
 pub mod shell_json;
 
@@ -92,11 +93,13 @@ pub struct Namespace {
     pub objects: Option<Vec<DbObject>>,
 }
 
-#[derive(Clone, Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Debug, Default, PartialEq)]
 pub struct QueryOutput {
     pub columns: Vec<String>,
     pub rows: Vec<Vec<Option<String>>>,
     pub documents: Vec<String>,
+    pub bson: Vec<mongodb::bson::Document>,
+    pub offset: u64,
     pub summary: String,
 }
 
@@ -164,6 +167,13 @@ impl Session {
         match self {
             Session::Mongo(session) => session.find(request).await,
             Session::Postgres(_) => Err(DbError::new("This connection does not accept a document query.")),
+        }
+    }
+
+    pub fn as_mongo(&self) -> Result<&mongo::MongoSession, DbError> {
+        match self {
+            Session::Mongo(session) => Ok(session),
+            Session::Postgres(_) => Err(DbError::new("This connection is not a MongoDB connection.")),
         }
     }
 
