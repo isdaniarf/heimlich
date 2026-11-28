@@ -1,0 +1,414 @@
+use std::sync::Arc;
+use std::time::Duration;
+
+use heimlich::db::postgres::browse_sql;
+use heimlich::db::{FindRequest, ObjectKind, Session, runtime, shell_json::parse_document};
+use heimlich::model::{DbKind, strip_password, with_password};
+use mongodb::bson::{Document, doc};
+use tokio::task::JoinHandle;
+
+mod support {
+    pub mod fake_postgres;
+}
+
+async fn start_fake_postgres() -> (String, JoinHandle<()>) {
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let server = tokio::spawn(support::fake_postgres::serve(listener));
+    (
+        format!("postgres://app@127.0.0.1:{port}/app?connect_timeout=3"),
+        server,
+    )
+}
+
+fn mongo_uri() -> Option<String> {
+    let uri = std::env::var("HEIMLICH_TEST_MONGO_URI").ok();
+    if uri.is_none() {
+        eprintln!("skipped: set HEIMLICH_TEST_MONGO_URI to run this test");
+    }
+    uri
+}
+
+fn postgres_uri() -> Option<String> {
+    let uri = std::env::var("HEIMLICH_TEST_PG_URI").ok();
+    if uri.is_none() {
+        eprintln!("skipped: set HEIMLICH_TEST_PG_URI to run this test");
+    }
+    uri
+}
+
+fn find(database: &str, collection: &str, filter: &str, sort: &str, skip: u64, limit: i64) -> FindRequest {
+    let sort = parse_document(sort).unwrap();
+    FindRequest {
+        database: database.to_string(),
+        collection: collection.to_string(),
+        filter: parse_document(filter).unwrap(),
+        sort: (!sort.is_empty()).then_some(sort),
+        skip,
+        limit,
+    }
+}
+
+#[test]
+fn mongo_session_lists_and_finds_documents() {
+    let Some(uri) = mongo_uri() else { return };
+    runtime().block_on(async {
+        let database = "heimlich_test_driver";
+        let client = mongodb::Client::with_uri_str(&uri).await.unwrap();
+        client.database(database).drop().await.unwrap();
+        let orders = client.database(database).collection::<Document>("orders");
+        let documents: Vec<Document> = (1..=25)
+            .map(|n| doc! {"_id": n, "status": if n % 2 == 0 { "PAID" } else { "OPEN" }, "total": n * 10})
+            .collect();
+        orders.insert_many(documents).await.unwrap();
+        client
+            .database(database)
+            .collection::<Document>("customers")
+            .insert_one(doc! {"name": "Ada", "address": {"city": "Jakarta"}})
+            .await
+            .unwrap();
+
+        let session = Session::connect(DbKind::Mongodb, &uri).await.unwrap();
+        assert_eq!(session.kind(), DbKind::Mongodb);
+        session.ping().await.unwrap();
+
+        let namespaces = session.namespaces().await.unwrap();
+        assert!(namespaces.iter().any(|namespace| namespace.name == database));
+        assert!(namespaces.iter().all(|namespace| namespace.objects.is_none()));
+
+        let objects = session.objects(database).await.unwrap();
+        let names: Vec<&str> = objects.iter().map(|object| object.name.as_str()).collect();
+        assert_eq!(names, ["customers", "orders"]);
+        assert!(objects.iter().all(|object| object.kind == ObjectKind::Collection));
+
+        let output = session
+            .find(find(database, "orders", "{ status: 'PAID' }", "{ total: -1 }", 2, 5))
+            .await
+            .unwrap();
+        assert_eq!(output.columns, ["_id", "status", "total"]);
+        let ids: Vec<&str> = output.rows.iter().map(|row| row[0].as_deref().unwrap()).collect();
+        assert_eq!(ids, ["20", "18", "16", "14", "12"]);
+        assert_eq!(output.summary, "Documents 3 to 7");
+        assert_eq!(output.documents.len(), 5);
+
+        let output = session
+            .find(find(database, "customers", "", "", 0, 50))
+            .await
+            .unwrap();
+        assert_eq!(output.rows.len(), 1);
+        let address = output.columns.iter().position(|column| column == "address").unwrap();
+        assert_eq!(output.rows[0][address].as_deref(), Some("{\"city\":\"Jakarta\"}"));
+
+        let output = session
+            .find(find(database, "missing", "", "", 0, 50))
+            .await
+            .unwrap();
+        assert!(output.rows.is_empty());
+        assert_eq!(output.summary, "No documents");
+
+        let error = session
+            .find(find(database, "orders", "{ $badOperator: 1 }", "", 0, 5))
+            .await
+            .unwrap_err();
+        assert!(!error.connection_lost, "{error}");
+        assert!(error.message.contains("$badOperator"), "{error}");
+
+        session.cancel().await;
+        client.database(database).drop().await.unwrap();
+    });
+}
+
+#[test]
+fn mongo_connect_reports_an_unreachable_server_as_a_lost_connection() {
+    runtime().block_on(async {
+        let uri = "mongodb://127.0.0.1:27999/?serverSelectionTimeoutMS=800&connectTimeoutMS=800";
+        let started = std::time::Instant::now();
+        let error = Session::connect(DbKind::Mongodb, uri).await.err().unwrap();
+        assert!(error.connection_lost, "{error}");
+        assert!(started.elapsed() < std::time::Duration::from_secs(6));
+    });
+}
+
+#[test]
+fn mongo_connect_rejects_a_bad_uri_without_a_retry_flag() {
+    runtime().block_on(async {
+        let error = Session::connect(DbKind::Mongodb, "mongodb://localhost/?w=notanumber&journal=maybe")
+            .await
+            .err()
+            .unwrap();
+        assert!(!error.connection_lost, "{error}");
+    });
+}
+
+#[test]
+fn postgres_connect_reports_an_unreachable_server_as_a_lost_connection() {
+    runtime().block_on(async {
+        let uri = "postgres://app@127.0.0.1:54999/app?connect_timeout=2";
+        let started = std::time::Instant::now();
+        let error = Session::connect(DbKind::Postgres, uri).await.err().unwrap();
+        assert!(error.connection_lost, "{error}");
+        assert!(started.elapsed() < std::time::Duration::from_secs(6));
+    });
+}
+
+#[test]
+fn postgres_connect_rejects_a_bad_uri_without_a_retry_flag() {
+    runtime().block_on(async {
+        let error = Session::connect(DbKind::Postgres, "postgres://app@localhost/app?sslmode=bogus")
+            .await
+            .err()
+            .unwrap();
+        assert!(!error.connection_lost, "{error}");
+        let error = Session::connect(DbKind::Postgres, "postgres://app@localhost:notaport/app")
+            .await
+            .err()
+            .unwrap();
+        assert!(!error.connection_lost, "{error}");
+    });
+}
+
+#[test]
+fn postgres_session_lists_and_queries_tables() {
+    let Some(uri) = postgres_uri() else { return };
+    runtime().block_on(async {
+        let session = Session::connect(DbKind::Postgres, &uri).await.unwrap();
+        assert_eq!(session.kind(), DbKind::Postgres);
+        session.ping().await.unwrap();
+
+        session
+            .run_sql(
+                "DROP SCHEMA IF EXISTS heimlich_test CASCADE; \
+                 CREATE SCHEMA heimlich_test; \
+                 CREATE TABLE heimlich_test.orders (id int PRIMARY KEY, status text, note text); \
+                 CREATE VIEW heimlich_test.paid AS SELECT * FROM heimlich_test.orders WHERE status = 'PAID'; \
+                 INSERT INTO heimlich_test.orders SELECT n, CASE WHEN n % 2 = 0 THEN 'PAID' ELSE 'OPEN' END, NULL FROM generate_series(1, 25) n;",
+            )
+            .await
+            .unwrap();
+
+        let namespaces = session.namespaces().await.unwrap();
+        let schema = namespaces
+            .iter()
+            .find(|namespace| namespace.name == "heimlich_test")
+            .unwrap();
+        let objects = schema.objects.as_ref().unwrap();
+        assert_eq!(objects.len(), 2);
+        assert_eq!(objects[0].name, "orders");
+        assert_eq!(objects[0].kind, ObjectKind::Table);
+        assert_eq!(objects[1].name, "paid");
+        assert_eq!(objects[1].kind, ObjectKind::View);
+        assert_eq!(session.objects("heimlich_test").await.unwrap().len(), 2);
+
+        let output = session
+            .run_sql("SELECT id, status, note FROM heimlich_test.orders WHERE status = 'PAID' ORDER BY id DESC LIMIT 3")
+            .await
+            .unwrap();
+        assert_eq!(output.columns, ["id", "status", "note"]);
+        assert_eq!(output.rows.len(), 3);
+        assert_eq!(output.rows[0], [Some("24".to_string()), Some("PAID".to_string()), None]);
+        assert_eq!(output.summary, "3 rows");
+
+        let output = session
+            .run_sql("SELECT id FROM heimlich_test.orders WHERE false")
+            .await
+            .unwrap();
+        assert_eq!(output.columns, ["id"]);
+        assert!(output.rows.is_empty());
+        assert_eq!(output.summary, "0 rows");
+
+        let output = session
+            .run_sql("UPDATE heimlich_test.orders SET note = 'x' WHERE id <= 4")
+            .await
+            .unwrap();
+        assert_eq!(output.summary, "OK, 4 rows affected");
+
+        let error = session.run_sql("SELECT * FROM heimlich_test.nope").await.unwrap_err();
+        assert!(!error.connection_lost, "{error}");
+        assert!(error.message.contains("does not exist"), "{error}");
+        session.ping().await.unwrap();
+
+        let output = session
+            .run_sql("SELECT generate_series(1, 6000) AS n")
+            .await
+            .unwrap();
+        assert_eq!(output.rows.len(), heimlich::db::MAX_SQL_ROWS);
+        assert_eq!(output.summary, "First 5000 of 6000 rows");
+
+        let session = std::sync::Arc::new(session);
+        let running = {
+            let session = session.clone();
+            tokio::spawn(async move { session.run_sql("SELECT pg_sleep(30)").await })
+        };
+        tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+        session.ping().await.unwrap();
+        session.cancel().await;
+        let error = running.await.unwrap().unwrap_err();
+        assert!(!error.connection_lost, "{error}");
+        assert!(error.message.contains("cancel"), "{error}");
+
+        session.run_sql("DROP SCHEMA heimlich_test CASCADE").await.unwrap();
+    });
+}
+
+fn with_database(uri: &str, database: &str) -> String {
+    let (base, query) = match uri.split_once('?') {
+        Some((base, query)) => (base, format!("?{query}")),
+        None => (uri, String::new()),
+    };
+    let (server, _) = base.rsplit_once('/').unwrap();
+    format!("{server}/{database}{query}")
+}
+
+#[test]
+fn postgres_session_finds_a_terminated_query_connection() {
+    let Some(uri) = postgres_uri() else { return };
+    runtime().block_on(async {
+        let admin = Session::connect(DbKind::Postgres, &uri).await.unwrap();
+        let backend_pid = |session: Arc<Session>| async move {
+            let output = session.run_sql("SELECT pg_backend_pid()").await.unwrap();
+            output.rows[0][0].clone().unwrap()
+        };
+
+        let idle = Arc::new(Session::connect(DbKind::Postgres, &uri).await.unwrap());
+        let pid = backend_pid(idle.clone()).await;
+        let output = admin
+            .run_sql(&format!("SELECT pg_terminate_backend({pid})"))
+            .await
+            .unwrap();
+        assert_eq!(output.rows[0][0].as_deref(), Some("t"));
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        let error = idle.ping().await.unwrap_err();
+        assert!(error.connection_lost, "{error}");
+        let error = idle.run_sql("SELECT 1").await.unwrap_err();
+        assert!(error.connection_lost, "{error}");
+
+        let busy = Arc::new(Session::connect(DbKind::Postgres, &uri).await.unwrap());
+        let pid = backend_pid(busy.clone()).await;
+        let running = {
+            let busy = busy.clone();
+            tokio::spawn(async move { busy.run_sql("SELECT pg_sleep(30)").await })
+        };
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        admin
+            .run_sql(&format!("SELECT pg_terminate_backend({pid})"))
+            .await
+            .unwrap();
+        let error = tokio::time::timeout(Duration::from_secs(5), running)
+            .await
+            .unwrap()
+            .unwrap()
+            .unwrap_err();
+        assert!(error.connection_lost, "{error}");
+        assert!(error.message.contains("terminating connection"), "{error}");
+        admin.ping().await.unwrap();
+    });
+}
+
+#[test]
+fn postgres_connect_reports_a_rejected_login_without_a_retry_flag() {
+    let Some(uri) = postgres_uri() else { return };
+    runtime().block_on(async {
+        let (without_password, _) = strip_password(&uri);
+        let wrong_password = with_password(&without_password, Some("heimlich-wrong-password"));
+        if let Err(error) = Session::connect(DbKind::Postgres, &wrong_password).await {
+            assert!(!error.connection_lost, "{error}");
+            assert!(error.message.contains("password authentication failed"), "{error}");
+        }
+
+        let unknown_database = with_database(&uri, "heimlich_no_such_database");
+        let error = Session::connect(DbKind::Postgres, &unknown_database)
+            .await
+            .err()
+            .unwrap();
+        assert!(!error.connection_lost, "{error}");
+        assert!(error.message.contains("does not exist"), "{error}");
+    });
+}
+
+#[test]
+fn postgres_session_reads_the_catalog_and_result_sets_from_a_protocol_stub() {
+    runtime().block_on(async {
+        let (uri, _server) = start_fake_postgres().await;
+        let session = Session::connect(DbKind::Postgres, &uri).await.unwrap();
+        assert_eq!(session.kind(), DbKind::Postgres);
+        session.ping().await.unwrap();
+
+        let namespaces = session.namespaces().await.unwrap();
+        let names: Vec<&str> = namespaces.iter().map(|namespace| namespace.name.as_str()).collect();
+        assert_eq!(names, ["public", "reporting"]);
+        let public = namespaces[0].objects.as_ref().unwrap();
+        let tables: Vec<&str> = public.iter().map(|object| object.name.as_str()).collect();
+        assert_eq!(tables, ["customers", "order_totals", "orders"]);
+        assert_eq!(public[0].kind, ObjectKind::Table);
+        assert_eq!(public[1].kind, ObjectKind::View);
+        assert!(namespaces[1].objects.as_ref().unwrap().is_empty());
+        assert_eq!(session.objects("public").await.unwrap().len(), 3);
+
+        let output = session.run_sql(&browse_sql("public", "orders", 200)).await.unwrap();
+        assert_eq!(output.columns, ["id", "order_no", "status", "total", "note"]);
+        assert_eq!(output.rows.len(), 25);
+        assert_eq!(output.rows[0][1].as_deref(), Some("ORD-00001"));
+        assert_eq!(output.rows[4][4], None);
+        assert_eq!(output.summary, "25 rows");
+
+        let output = session.run_sql("SELECT * FROM generate_series(1, 6000)").await.unwrap();
+        assert_eq!(output.rows.len(), 5000);
+        assert_eq!(output.summary, "First 5000 of 6000 rows");
+
+        let output = session.run_sql("UPDATE orders SET status = 'PAID'").await.unwrap();
+        assert!(output.columns.is_empty());
+        assert_eq!(output.summary, "OK, 3 rows affected");
+
+        let output = session.run_sql("BEGIN; SELECT * FROM orders").await.unwrap();
+        assert_eq!(output.summary, "25 rows (last of 2 statements)");
+
+        let error = session.run_sql("SELECT syntax_error").await.unwrap_err();
+        assert!(!error.connection_lost, "{error}");
+        assert!(error.message.contains("syntax error"), "{error}");
+        assert_eq!(session.run_sql("SELECT 1").await.unwrap().summary, "1 row");
+    });
+}
+
+#[test]
+fn postgres_session_cancels_a_running_statement() {
+    runtime().block_on(async {
+        let (uri, _server) = start_fake_postgres().await;
+        let session = Arc::new(Session::connect(DbKind::Postgres, &uri).await.unwrap());
+        let worker = session.clone();
+        let query = tokio::spawn(async move { worker.run_sql("SELECT pg_sleep(30)").await });
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        session.ping().await.unwrap();
+        session.cancel().await;
+        let error = tokio::time::timeout(Duration::from_secs(5), query)
+            .await
+            .unwrap()
+            .unwrap()
+            .unwrap_err();
+        assert!(!error.connection_lost, "{error}");
+        assert!(error.message.contains("canceling statement"), "{error}");
+        assert_eq!(session.run_sql("SELECT 1").await.unwrap().summary, "1 row");
+    });
+}
+
+#[test]
+fn postgres_session_reports_a_dropped_connection_as_lost() {
+    runtime().block_on(async {
+        let (uri, server) = start_fake_postgres().await;
+        let session = Session::connect(DbKind::Postgres, &uri).await.unwrap();
+        let error = session.run_sql("SELECT drop_connection").await.unwrap_err();
+        assert!(error.connection_lost, "{error}");
+        let error = session.ping().await.unwrap_err();
+        assert!(error.connection_lost, "{error}");
+
+        let session = Session::connect(DbKind::Postgres, &uri).await.unwrap();
+        let error = session.run_sql("SELECT admin_shutdown").await.unwrap_err();
+        assert!(error.connection_lost, "{error}");
+
+        server.abort();
+        let _ = server.await;
+        let error = session.ping().await.unwrap_err();
+        assert!(error.connection_lost, "{error}");
+        let error = Session::connect(DbKind::Postgres, &uri).await.err().unwrap();
+        assert!(error.connection_lost, "{error}");
+    });
+}
