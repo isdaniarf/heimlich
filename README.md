@@ -18,7 +18,7 @@ Heimlich is a minimalist macOS database client for MongoDB and PostgreSQL. It us
 - Click a connection to connect and to open a query tab.
 - Run SQL statements on PostgreSQL. Run filter, sort, and limit queries on MongoDB.
 - Write MongoDB shell statements as free text. Read, insert, update, and delete documents. The editor suggests names while you type.
-- See MongoDB documents as a table or as document trees.
+- See MongoDB documents as a table, as document trees, or as JSON.
 - Select many rows or documents and copy them as a JSON list.
 - Go to a collection or a table by its name with `Cmd+P`.
 - See the statistics, the indexes, and the validation rules of a MongoDB collection. Create, change, hide, and drop an index.
@@ -105,11 +105,12 @@ Click a row in a result to see the row as JSON.
 - Click a row to select it.
 - Hold `Cmd` and click to add a row to the selection or to remove it.
 - Hold `Shift` and click to select all rows between the last clicked row and this row.
+- Hold `Shift` and press `↑` or `↓` to extend the selection by one row. The opposite arrow makes the selection smaller.
 - Press `Cmd+A` to select all rows of the page.
 - Press `Cmd+C` to copy the selection. One row gives a JSON object. Two or more rows give a JSON list.
 - The status bar shows the number of selected rows and a copy button.
 
-The selection works in the table and in the document trees.
+The selection works in the table and in the document trees. In the JSON view, select text and press `Cmd+C`.
 
 ### Quick open
 
@@ -176,14 +177,28 @@ The editor shows suggestions while you type:
 
 Press `Enter` to accept a suggestion. Press `Esc` to close the list. Press `Ctrl+Space` to show the suggestions again.
 
-#### Table and document trees
+#### Result views
 
-- Press `Option+Cmd+T` to change between the table and the document trees. The status bar has a button for each view.
+A MongoDB result has three views: the table, the document trees, and JSON.
+
+- Press `Option+Cmd+T` to go to the next view. The status bar has a button for each view.
+- The settings page sets the view of a new tab.
+
+Document trees:
+
+- Each document starts collapsed. The row shows the `_id` value and the number of fields.
+- Press `↑` or `↓` to select the previous document or the next document.
+- Press `→` to expand the selected document. Press `←` to collapse it.
 - Click the arrow of a document or a field to expand it or to collapse it.
 - Hold `Option` and click the arrow to expand or collapse all levels below it.
 - Press `Option+Cmd+]` to expand all documents fully. Press `Option+Cmd+[` to collapse all documents.
 - A right-click on a tree row shows more commands: Expand Recursively, Collapse Recursively, Copy Value, Copy Field Path, and Copy Document as JSON.
-- The settings page sets the view of a new tab.
+
+JSON:
+
+- The view shows the documents of the page as one JSON list. You cannot change the text.
+- Move the pointer to the line numbers to see the fold arrows. Click an arrow to fold an object or a list.
+- Press `Cmd+A` and then `Cmd+C` in the view to copy all documents.
 
 #### Collection information and indexes
 
@@ -208,7 +223,7 @@ Press `Cmd+,` to open the settings tab.
 | --- | --- |
 | Theme | Use the macOS appearance, the light theme, or the dark theme. |
 | Query mode | A new MongoDB tab starts in the fields mode or in the free text mode. |
-| Result view | A new MongoDB tab shows a table or document trees. |
+| Result view | A new MongoDB tab shows a table, document trees, or JSON. |
 | Documents for each page | Heimlich uses this limit when a query gives no limit. The maximum is 1,000. |
 
 Heimlich saves the settings in `settings.json` in the data folder.
@@ -244,11 +259,13 @@ These are the default shortcuts.
 | `Cmd+Enter` | Run query |
 | `Cmd+.` | Stop query |
 | `Option+Cmd+M` | Change the MongoDB query mode |
-| `Option+Cmd+T` | Change the result view (table or tree) |
+| `Option+Cmd+T` | Change the result view (table, tree, or JSON) |
 | `Option+Cmd+]` | Expand all documents |
 | `Option+Cmd+[` | Collapse all documents |
 | `Cmd+C` | Copy the selected rows as JSON |
 | `Cmd+A` | Select all rows |
+| `Shift+↑` | Extend the selection up |
+| `Shift+↓` | Extend the selection down |
 | `Cmd+I` | Show the collection information |
 | `Cmd+R` | Refresh the schema |
 | `Cmd+Shift+D` | Disconnect |
