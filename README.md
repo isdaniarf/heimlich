@@ -4,6 +4,8 @@ Heimlich is a minimalist macOS database client for MongoDB and PostgreSQL. It us
 
 ![The Heimlich window with the connection tree, a SQL tab, and the row detail panel](docs/screenshot.png)
 
+![The Heimlich window with a MongoDB tab, a filter, a sort, and the document as JSON](docs/screenshot-mongodb.png)
+
 ## Features
 
 - Save many connections. Start each connection from a MongoDB URI or a PostgreSQL URI.
