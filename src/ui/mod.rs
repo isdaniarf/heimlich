@@ -1,6 +1,7 @@
 pub mod collection_tab;
 pub mod connection_form;
 pub mod doc_tree;
+pub mod edit;
 pub mod mongo_complete;
 pub mod query_tab;
 pub mod quick_open;

@@ -7,6 +7,7 @@ use postgres_native_tls::MakeTlsConnector;
 use tokio_postgres::config::SslMode;
 use tokio_postgres::{Client, Config, SimpleQueryMessage};
 
+use super::edit::sql_literal;
 use super::{DbError, DbObject, Namespace, ObjectKind, QueryOutput};
 
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(8);
@@ -205,6 +206,37 @@ impl PgSession {
         }
         output.summary = summarize(has_result_set, total_rows, output.rows.len(), statements, last_count);
         Ok(output)
+    }
+
+    pub async fn primary_key(&self, table: &str) -> Result<Vec<String>, DbError> {
+        let sql = format!(
+            "SELECT a.attname \
+             FROM pg_catalog.pg_index i \
+             JOIN pg_catalog.pg_attribute a ON a.attrelid = i.indrelid AND a.attnum = ANY(i.indkey) \
+             WHERE i.indrelid = {}::regclass AND i.indisprimary \
+             ORDER BY array_position(i.indkey::int2[], a.attnum)",
+            sql_literal(table)
+        );
+        let messages = self.user.simple_query(&sql).await.map_err(to_error)?;
+        Ok(messages
+            .into_iter()
+            .filter_map(|message| match message {
+                SimpleQueryMessage::Row(row) => row.get(0).map(str::to_string),
+                _ => None,
+            })
+            .collect())
+    }
+
+    pub async fn update_row(&self, sql: &str) -> Result<Option<Vec<Option<String>>>, DbError> {
+        let messages = self.user.simple_query(sql).await.map_err(to_error)?;
+        Ok(messages.into_iter().find_map(|message| match message {
+            SimpleQueryMessage::Row(row) => Some(
+                (0..row.len())
+                    .map(|index| row.get(index).map(str::to_string))
+                    .collect(),
+            ),
+            _ => None,
+        }))
     }
 
     pub async fn cancel(&self) {

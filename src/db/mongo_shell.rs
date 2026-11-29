@@ -103,6 +103,25 @@ impl Statement {
         }
     }
 
+    pub fn editable_find(&self) -> Option<(Option<&str>, &str)> {
+        match self {
+            Statement::Command(ShellCommand {
+                database,
+                collection: Some(collection),
+                op:
+                    Op::Find(FindSpec {
+                        projection: None,
+                        count: false,
+                        ..
+                    })
+                    | Op::FindOne {
+                        projection: None, ..
+                    },
+            }) => Some((database.as_deref(), collection)),
+            _ => None,
+        }
+    }
+
     pub fn changes_schema(&self) -> bool {
         matches!(
             self,
@@ -1021,6 +1040,27 @@ mod tests {
         );
         assert_eq!(find_fields(&parse_statement("db.orders.find().skip(5)").unwrap()), None);
         assert_eq!(find_fields(&parse_statement("db.orders.drop()").unwrap()), None);
+    }
+
+    #[test]
+    fn finds_the_statements_with_documents_that_heimlich_can_edit() {
+        let editable = |text: &str| {
+            parse_statement(text)
+                .unwrap()
+                .editable_find()
+                .map(|(database, collection)| (database.map(str::to_string), collection.to_string()))
+        };
+        assert_eq!(editable("db.orders.find({ a: 1 }).sort({ a: 1 }).limit(5)"), Some((None, "orders".into())));
+        assert_eq!(
+            editable("db.getSiblingDB('shop').orders.findOne({ a: 1 })"),
+            Some((Some("shop".into()), "orders".into()))
+        );
+        assert_eq!(editable("db.orders.find({}, { a: 1 })"), None);
+        assert_eq!(editable("db.orders.findOne({}, { a: 1 })"), None);
+        assert_eq!(editable("db.orders.find().count()"), None);
+        assert_eq!(editable("db.orders.aggregate([])"), None);
+        assert_eq!(editable("db.orders.distinct('a')"), None);
+        assert_eq!(editable("show dbs"), None);
     }
 
     #[test]

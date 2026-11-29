@@ -1,26 +1,32 @@
 use std::collections::{BTreeSet, HashSet};
 use std::ops::Range;
 
-use gpui_kit::component::menu::{ContextMenuExt as _, PopupMenu, PopupMenuItem};
+use gpui_kit::assets::IconName as Lucide;
+use gpui_kit::component::button::{Button, ButtonVariants as _};
+use gpui_kit::component::input::{IndentInline, InputState, OutdentInline};
+use gpui_kit::component::menu::{ContextMenuExt as _, DropdownMenu as _, PopupMenu, PopupMenuItem};
 use gpui_kit::component::scroll::ScrollableElement as _;
 use gpui_kit::component::{ActiveTheme as _, Icon, IconName, Sizable as _, h_flex};
 use gpui_kit::base::{GlobalState, SelectableText, TextSelection};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::{
-    AnyElement, App, ClipboardItem, Context, ElementId, Entity, FocusHandle, Focusable,
-    HighlightStyle, InteractiveElement as _, IntoElement, KeyDownEvent, Modifiers, MouseButton,
-    MouseDownEvent, ParentElement as _, Render, ScrollStrategy, SharedString, Styled as _,
-    UniformListScrollHandle, Window, div, px, uniform_list,
+    AnyElement, App, ClipboardItem, Context, Div, ElementId, Entity, FocusHandle, Focusable,
+    HighlightStyle, Hsla, InteractiveElement as _, IntoElement, KeyDownEvent, Modifiers, MouseButton,
+    MouseDownEvent, ParentElement as _, Render, ScrollStrategy, SharedString, Stateful, Styled as _,
+    Subscription, UniformListScrollHandle, Window, div, px, uniform_list,
 };
 use mongodb::bson::{Bson, Document};
 
 use crate::actions::{ExtendSelectionDown, ExtendSelectionUp, TREE_CONTEXT};
+use crate::db::edit::{ID_FIELD, ValueType, value_at};
+use crate::ui::edit::{EditState, Slot, field_editor};
 use crate::ui::result_table::{copy_label, json_list, step_row};
 
 const SEPARATOR: char = '\u{1f}';
 const ROW_HEIGHT: f32 = 24.;
 const INDENT: f32 = 16.;
 const MAX_TEXT_CHARS: usize = 200;
+const KEY_INPUT_WIDTH: f32 = 180.;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum ValueKind {
@@ -198,9 +204,18 @@ fn push_rows(
     }
 }
 
-fn flatten(documents: &[Bson], first_number: u64, expanded: &HashSet<String>) -> Vec<TreeRow> {
+fn flatten(
+    documents: &[Bson],
+    first_number: u64,
+    expanded: &HashSet<String>,
+    draft: Option<(usize, &Bson)>,
+) -> Vec<TreeRow> {
     let mut rows = Vec::new();
     for (index, document) in documents.iter().enumerate() {
+        let document = match draft {
+            Some((edited, draft)) if edited == index => draft,
+            _ => document,
+        };
         let number = first_number + index as u64;
         push_rows(
             document,
@@ -248,6 +263,23 @@ fn resolve<'a>(documents: &'a [Bson], path: &str) -> Option<&'a Bson> {
 
 fn field_path(path: &str) -> String {
     path.split(SEPARATOR).skip(1).collect::<Vec<_>>().join(".")
+}
+
+fn path_parts(path: &str) -> Vec<String> {
+    path.split(SEPARATOR).skip(1).map(str::to_string).collect()
+}
+
+fn row_path(document: usize, parts: &[String]) -> String {
+    parts
+        .iter()
+        .fold(document.to_string(), |path, part| child_path(&path, part))
+}
+
+fn slot_parts(slot: &Slot) -> Option<&[String]> {
+    match slot {
+        Slot::Value(parts) | Slot::Key(parts) => Some(parts),
+        Slot::Cell(_) => None,
+    }
 }
 
 fn value_text(value: &Bson) -> String {
@@ -321,10 +353,15 @@ pub struct DocTree {
     menu_row: Option<usize>,
     scroll: UniformListScrollHandle,
     focus_handle: FocusHandle,
+    edit: Entity<EditState>,
+    edit_index: Option<usize>,
+    active_path: Option<String>,
+    _subscription: Subscription,
 }
 
 impl DocTree {
-    pub fn new(cx: &mut Context<Self>) -> Self {
+    pub fn new(edit: Entity<EditState>, cx: &mut Context<Self>) -> Self {
+        let subscription = cx.observe(&edit, |this, _, cx| this.on_edit_changed(cx));
         Self {
             documents: Vec::new(),
             first_number: 1,
@@ -334,6 +371,10 @@ impl DocTree {
             menu_row: None,
             scroll: UniformListScrollHandle::new(),
             focus_handle: cx.focus_handle(),
+            edit,
+            edit_index: None,
+            active_path: None,
+            _subscription: subscription,
         }
     }
 
@@ -355,6 +396,143 @@ impl DocTree {
         self.selection.selected.len()
     }
 
+    pub fn single_selected(&self) -> Option<usize> {
+        match self.selection.selected.len() {
+            1 => self.selection.selected.first().copied(),
+            _ => None,
+        }
+    }
+
+    pub fn document(&self, index: usize) -> Option<&Bson> {
+        self.documents.get(index)
+    }
+
+    pub fn replace_document(&mut self, index: usize, document: Document, cx: &mut Context<Self>) {
+        if let Some(current) = self.documents.get_mut(index) {
+            *current = Bson::Document(document);
+        }
+        self.rebuild(cx);
+    }
+
+    fn on_edit_changed(&mut self, cx: &mut Context<Self>) {
+        let state = self.edit.read(cx);
+        let index = state
+            .index()
+            .filter(|_| state.draft().is_some_and(|draft| draft.document().is_some()));
+        let active = index
+            .zip(state.active_slot().and_then(slot_parts))
+            .map(|(index, parts)| row_path(index, parts));
+        let opened = index.filter(|index| self.edit_index != Some(*index));
+        self.edit_index = index;
+        if let Some(index) = opened {
+            self.expanded.insert(index.to_string());
+        }
+        self.rebuild(cx);
+        let target = match &active {
+            Some(path) if self.active_path.as_ref() != Some(path) => {
+                self.rows.iter().position(|row| row.path == *path)
+            }
+            _ => opened.and_then(|index| self.root_row(index)),
+        };
+        self.active_path = active;
+        if let Some(row_ix) = target {
+            self.scroll.scroll_to_item(row_ix, ScrollStrategy::Nearest);
+        }
+    }
+
+    fn value_of<'a>(&'a self, path: &str, cx: &'a App) -> Option<&'a Bson> {
+        let index = path.split(SEPARATOR).next()?.parse::<usize>().ok()?;
+        let state = self.edit.read(cx);
+        let draft = state
+            .draft()
+            .filter(|_| state.index() == Some(index))
+            .and_then(|draft| draft.document());
+        match draft {
+            Some(root) => value_at(root, &path_parts(path)),
+            None => resolve(&self.documents, path),
+        }
+    }
+
+    fn value_slots(&self) -> Vec<(usize, Slot)> {
+        self.rows
+            .iter()
+            .enumerate()
+            .filter(|(_, row)| {
+                Some(row.document) == self.edit_index && row.depth > 0 && row.kind != ValueKind::Container
+            })
+            .map(|(row_ix, row)| (row_ix, path_parts(&row.path)))
+            .filter(|(_, parts)| parts.as_slice() != [ID_FIELD])
+            .map(|(row_ix, parts)| (row_ix, Slot::Value(parts)))
+            .collect()
+    }
+
+    pub fn shows_slot(&self, slot: &Slot) -> bool {
+        let path = self
+            .edit_index
+            .zip(slot_parts(slot))
+            .map(|(index, parts)| row_path(index, parts));
+        path.is_some_and(|path| self.rows.iter().any(|row| row.path == path))
+    }
+
+    pub fn first_slot(&self) -> Option<Slot> {
+        self.value_slots().into_iter().next().map(|(_, slot)| slot)
+    }
+
+    fn next_slot(&self, current: Option<&Slot>, forward: bool) -> Option<Slot> {
+        let current = current?;
+        let path = row_path(self.edit_index?, slot_parts(current)?);
+        let row_ix = self.rows.iter().position(|row| row.path == path)?;
+        let from_key = matches!(current, Slot::Key(_));
+        let slots = self.value_slots();
+        let found = if forward {
+            slots
+                .into_iter()
+                .find(|(other, _)| *other > row_ix || (from_key && *other == row_ix))
+        } else {
+            slots.into_iter().rev().find(|(other, _)| *other < row_ix)
+        };
+        found.map(|(_, slot)| slot)
+    }
+
+    fn step_input(&mut self, forward: bool, window: &mut Window, cx: &mut Context<Self>) {
+        let edit = self.edit.clone();
+        if !edit.update(cx, |edit, cx| edit.commit(cx)) {
+            return;
+        }
+        self.rebuild(cx);
+        let next = self.next_slot(edit.read(cx).last_slot(), forward);
+        edit.update(cx, |edit, cx| match next {
+            Some(slot) => {
+                edit.activate(slot, window, cx);
+            }
+            None => edit.release(cx),
+        });
+    }
+
+    fn activate(&mut self, slot: Slot, window: &mut Window, cx: &mut Context<Self>) {
+        TextSelection::clear(window, cx);
+        self.edit
+            .update(cx, |edit, cx| edit.activate(slot, window, cx));
+    }
+
+    fn add_child(&mut self, row_ix: usize, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(row) = self.rows.get(row_ix) else {
+            return;
+        };
+        let parts = path_parts(&row.path);
+        self.expanded.insert(row.path.clone());
+        self.edit
+            .update(cx, |edit, cx| edit.add_child(parts, window, cx));
+    }
+
+    fn remove_row(&mut self, row_ix: usize, cx: &mut Context<Self>) {
+        let Some(row) = self.rows.get(row_ix) else {
+            return;
+        };
+        let parts = path_parts(&row.path);
+        self.edit.update(cx, |edit, cx| edit.remove(parts, cx));
+    }
+
     pub fn all_json(&self) -> Option<String> {
         if self.documents.is_empty() {
             return None;
@@ -368,7 +546,11 @@ impl DocTree {
     }
 
     fn rebuild(&mut self, cx: &mut Context<Self>) {
-        self.rows = flatten(&self.documents, self.first_number, &self.expanded);
+        let state = self.edit.read(cx);
+        let draft = state
+            .index()
+            .zip(state.draft().and_then(|draft| draft.document()));
+        self.rows = flatten(&self.documents, self.first_number, &self.expanded, draft);
         cx.notify();
     }
 
@@ -459,7 +641,7 @@ impl DocTree {
             return;
         };
         let mut paths = Vec::new();
-        if let Some(value) = resolve(&self.documents, &row.path) {
+        if let Some(value) = self.value_of(&row.path, cx) {
             container_paths(value, &row.path, &mut paths);
         }
         self.expanded.extend(paths);
@@ -525,13 +707,54 @@ impl DocTree {
         cx.notify();
     }
 
-    fn build_menu(&self, menu: PopupMenu, view: &Entity<Self>) -> PopupMenu {
+    fn edit_menu(&self, row: &TreeRow, menu: PopupMenu, cx: &App) -> PopupMenu {
+        let state = self.edit.read(cx);
+        if state.target().is_none() {
+            return menu;
+        }
+        let edit = self.edit.clone();
+        if state.index() != Some(row.document) {
+            let document = row.document;
+            return match self.single_selected() {
+                Some(selected) if selected == document => menu
+                    .item(PopupMenuItem::new("Edit Document").on_click(move |_, _, cx| {
+                        edit.update(cx, |edit, cx| edit.request_start(document, cx));
+                    }))
+                    .separator(),
+                _ => menu,
+            };
+        }
+        let parts = path_parts(&row.path);
+        let slot = Slot::Value(parts.clone());
+        if row.depth == 0 || state.draft().is_none_or(|draft| draft.check(&slot).is_err()) {
+            return menu;
+        }
+        let in_list = parts
+            .split_last()
+            .and_then(|(_, parent)| state.draft()?.value(parent))
+            .is_some_and(|parent| matches!(parent, Bson::Array(_)));
+        let set_null = {
+            let edit = edit.clone();
+            PopupMenuItem::new("Set to Null").on_click(move |_, _, cx| {
+                edit.update(cx, |edit, cx| edit.set_null(slot.clone(), cx));
+            })
+        };
+        let remove = PopupMenuItem::new(if in_list { "Remove Item" } else { "Remove Field" }).on_click(
+            move |_, _, cx| {
+                edit.update(cx, |edit, cx| edit.remove(parts.clone(), cx));
+            },
+        );
+        menu.item(set_null).item(remove).separator()
+    }
+
+    fn build_menu(&self, menu: PopupMenu, view: &Entity<Self>, cx: &App) -> PopupMenu {
         let Some((row_ix, row)) = self
             .menu_row
             .and_then(|row_ix| Some((row_ix, self.rows.get(row_ix)?)))
         else {
             return menu;
         };
+        let menu = self.edit_menu(row, menu, cx);
         let act = |label: &'static str, action: fn(&mut Self, usize, &mut Context<Self>)| {
             let view = view.clone();
             PopupMenuItem::new(label).on_click(move |_, _, cx| {
@@ -551,7 +774,7 @@ impl DocTree {
                 .separator();
         }
         if row.depth > 0 {
-            if let Some(value) = resolve(&self.documents, &row.path) {
+            if let Some(value) = self.value_of(&row.path, cx) {
                 menu = menu.item(copy("Copy Value".into(), value_text(value)));
             }
             menu = menu.item(copy("Copy Field Path".into(), field_path(&row.path)));
@@ -563,29 +786,21 @@ impl DocTree {
         }
     }
 
-    fn render_row(&self, row_ix: usize, cx: &mut Context<Self>) -> AnyElement {
-        let row = &self.rows[row_ix];
+    fn value_color(kind: ValueKind, cx: &App) -> Hsla {
         let theme = cx.theme();
-        let muted = theme.muted_foreground;
-        let selected = self.selection.selected.contains(&row.document);
-        let value_color = match row.kind {
-            ValueKind::Container => muted,
+        match kind {
+            ValueKind::Container => theme.muted_foreground,
             ValueKind::Text => theme.green,
             ValueKind::Number => theme.blue,
             ValueKind::Keyword => theme.magenta,
             ValueKind::Special => theme.yellow,
-        };
-        let key_color = if row.depth == 0 { muted } else { theme.foreground };
-        let (text, value_start) = row_text(row);
-        let color = |color| HighlightStyle {
-            color: Some(color),
-            ..Default::default()
-        };
-        let highlights = [
-            (0..value_start, color(key_color)),
-            (value_start..text.len(), color(value_color)),
-        ];
-        let chevron = div()
+        }
+    }
+
+    fn render_chevron(&self, row_ix: usize, cx: &Context<Self>) -> Stateful<Div> {
+        let row = &self.rows[row_ix];
+        let muted = cx.theme().muted_foreground;
+        div()
             .id(("doc-chevron", row_ix))
             .w(px(INDENT))
             .h_full()
@@ -613,7 +828,12 @@ impl DocTree {
                             }
                         }),
                     )
-            });
+            })
+    }
+
+    fn render_frame(&self, row_ix: usize, cx: &Context<Self>) -> Stateful<Div> {
+        let row = &self.rows[row_ix];
+        let theme = cx.theme();
         h_flex()
             .id(ElementId::Name(format!("doc-row-{}", row.path).into()))
             .w_full()
@@ -623,13 +843,6 @@ impl DocTree {
             .gap_1()
             .when(row.depth == 0 && row_ix > 0, |this| {
                 this.border_t_1().border_color(theme.border)
-            })
-            .map(|this| {
-                if selected {
-                    this.bg(theme.tokens.table_active)
-                } else {
-                    this.hover(|this| this.bg(theme.tokens.table_hover))
-                }
             })
             .on_mouse_down(
                 MouseButton::Left,
@@ -641,7 +854,35 @@ impl DocTree {
                 MouseButton::Right,
                 cx.listener(move |this, _: &MouseDownEvent, _, cx| this.on_row_menu(row_ix, cx)),
             )
-            .child(chevron)
+            .child(self.render_chevron(row_ix, cx))
+    }
+
+    fn render_row(&self, row_ix: usize, cx: &mut Context<Self>) -> AnyElement {
+        let row = &self.rows[row_ix];
+        if Some(row.document) == self.edit_index {
+            return self.render_edit_row(row_ix, cx);
+        }
+        let theme = cx.theme();
+        let muted = theme.muted_foreground;
+        let selected = self.selection.selected.contains(&row.document);
+        let key_color = if row.depth == 0 { muted } else { theme.foreground };
+        let (text, value_start) = row_text(row);
+        let color = |color| HighlightStyle {
+            color: Some(color),
+            ..Default::default()
+        };
+        let highlights = [
+            (0..value_start, color(key_color)),
+            (value_start..text.len(), color(Self::value_color(row.kind, cx))),
+        ];
+        self.render_frame(row_ix, cx)
+            .map(|this| {
+                if selected {
+                    this.bg(theme.tokens.table_active)
+                } else {
+                    this.hover(|this| this.bg(theme.tokens.table_hover))
+                }
+            })
             .child(
                 h_flex().flex_1().min_w_0().overflow_hidden().child(
                     div().flex_shrink_0().whitespace_nowrap().child(
@@ -651,6 +892,152 @@ impl DocTree {
                     ),
                 ),
             )
+            .into_any_element()
+    }
+
+    fn render_field_input(&self, input: &Entity<InputState>, cx: &Context<Self>) -> Div {
+        field_editor(input, &self.edit)
+            .on_action(cx.listener(|this, _: &IndentInline, window, cx| {
+                this.step_input(true, window, cx)
+            }))
+            .on_action(cx.listener(|this, _: &OutdentInline, window, cx| {
+                this.step_input(false, window, cx)
+            }))
+    }
+
+    fn render_type_button(&self, row_ix: usize, parts: &[String], current: ValueType) -> impl IntoElement + use<> {
+        let edit = self.edit.clone();
+        let parts = parts.to_vec();
+        Button::new(("value-type", row_ix))
+            .ghost()
+            .xsmall()
+            .label(current.label())
+            .tooltip("Change the type of the value")
+            .dropdown_menu(move |menu, _, _| {
+                ValueType::CHOICES.into_iter().fold(menu, |menu, choice| {
+                    let (edit, parts) = (edit.clone(), parts.clone());
+                    menu.item(
+                        PopupMenuItem::new(choice.label())
+                            .checked(choice == current)
+                            .on_click(move |_, _, cx| {
+                                edit.update(cx, |edit, cx| edit.set_type(parts.clone(), choice, cx));
+                            }),
+                    )
+                })
+            })
+    }
+
+    fn render_edit_row(&self, row_ix: usize, cx: &mut Context<Self>) -> AnyElement {
+        let row = &self.rows[row_ix];
+        let state = self.edit.read(cx);
+        let theme = cx.theme();
+        let muted = theme.muted_foreground;
+        let parts = path_parts(&row.path);
+        let is_root = row.depth == 0;
+        let value = state.draft().and_then(|draft| draft.value(&parts));
+        let value_type = value.map(ValueType::of);
+        let parent = parts
+            .split_last()
+            .and_then(|(_, parent)| state.draft()?.value(parent));
+        let in_list = matches!(parent, Some(Bson::Array(_)));
+        let is_list = value_type == Some(ValueType::Array);
+        let key_slot = Slot::Key(parts.clone());
+        let value_slot = Slot::Value(parts.clone());
+        let locked = is_root || state.draft().is_none_or(|draft| draft.check(&value_slot).is_err());
+        let can_rename = !locked && !in_list;
+        let can_edit = !locked && row.kind != ValueKind::Container;
+        let activate = |slot: Slot| {
+            cx.listener(move |this, _: &MouseDownEvent, window, cx| {
+                cx.stop_propagation();
+                this.activate(slot.clone(), window, cx);
+            })
+        };
+        let key = match state.input_for(&key_slot) {
+            Some(input) => self
+                .render_field_input(&input, cx)
+                .w(px(KEY_INPUT_WIDTH))
+                .flex_shrink_0()
+                .into_any_element(),
+            None => div()
+                .id(("doc-key", row_ix))
+                .flex_shrink_0()
+                .whitespace_nowrap()
+                .text_color(if is_root || in_list { muted } else { theme.foreground })
+                .when(can_rename, |this| {
+                    this.cursor_text()
+                        .on_mouse_down(MouseButton::Left, activate(key_slot))
+                })
+                .child(if is_root {
+                    SharedString::from(format!("#{}", row.key))
+                } else {
+                    row.key.clone()
+                })
+                .into_any_element(),
+        };
+        let value = match state.input_for(&value_slot) {
+            Some(input) => self
+                .render_field_input(&input, cx)
+                .flex_1()
+                .min_w_0()
+                .into_any_element(),
+            None => h_flex()
+                .flex_1()
+                .min_w_0()
+                .overflow_hidden()
+                .child(
+                    div()
+                        .id(("doc-value", row_ix))
+                        .flex_shrink_0()
+                        .whitespace_nowrap()
+                        .rounded_sm()
+                        .text_color(Self::value_color(row.kind, cx))
+                        .when(!is_root && state.is_changed(&value_slot), |this| {
+                            this.bg(theme.warning.opacity(0.28))
+                        })
+                        .when(can_edit, |this| {
+                            this.cursor_text()
+                                .on_mouse_down(MouseButton::Left, activate(value_slot))
+                        })
+                        .child(row.value.clone()),
+                )
+                .into_any_element(),
+        };
+        let add_button = |tooltip: &'static str| {
+            Button::new(("add-child", row_ix))
+                .ghost()
+                .xsmall()
+                .icon(Lucide::Plus)
+                .tooltip(tooltip)
+                .on_click(cx.listener(move |this, _, window, cx| this.add_child(row_ix, window, cx)))
+        };
+        let controls = h_flex()
+            .flex_shrink_0()
+            .gap_1()
+            .when(is_root, |this| this.child(add_button("Add a field")))
+            .when(!locked, |this| {
+                this.children(value_type.map(|current| self.render_type_button(row_ix, &parts, current)))
+                    .when(row.kind == ValueKind::Container, |this| {
+                        this.child(add_button(if is_list { "Add an item" } else { "Add a field" }))
+                    })
+                    .child(
+                        Button::new(("remove-value", row_ix))
+                            .ghost()
+                            .xsmall()
+                            .icon(Lucide::X)
+                            .tooltip(if in_list { "Remove the item" } else { "Remove the field" })
+                            .on_click(cx.listener(move |this, _, _, cx| this.remove_row(row_ix, cx))),
+                    )
+            });
+        self.render_frame(row_ix, cx)
+            .bg(theme.info.opacity(0.14))
+            .child(
+                h_flex()
+                    .flex_shrink_0()
+                    .child(key)
+                    .when(!is_root, |this| this.child(div().text_color(muted).child(":"))),
+            )
+            .child(value)
+            .child(controls)
             .into_any_element()
     }
 }
@@ -678,7 +1065,7 @@ impl Render for DocTree {
             .relative()
             .size_full()
             .vertical_scrollbar(&self.scroll)
-            .context_menu(move |menu, _, cx| view.read(cx).build_menu(menu, &view))
+            .context_menu(move |menu, _, cx| view.read(cx).build_menu(menu, &view, cx))
             .child(
                 div()
                     .size_full()
@@ -731,7 +1118,7 @@ mod tests {
 
     #[test]
     fn shows_only_the_document_rows_when_all_are_collapsed() {
-        let rows = flatten(&documents(), 51, &HashSet::new());
+        let rows = flatten(&documents(), 51, &HashSet::new(), None);
         assert_eq!(labels(&rows), ["51 = _id: 7 · 5 fields", "52 = 1 field"]);
         assert!(rows.iter().all(|row| row.expandable && !row.expanded));
     }
@@ -739,7 +1126,7 @@ mod tests {
     #[test]
     fn shows_the_fields_of_an_expanded_document() {
         let expanded = HashSet::from(["0".to_string(), path(&["0", "customer"])]);
-        let rows = flatten(&documents(), 1, &expanded);
+        let rows = flatten(&documents(), 1, &expanded, None);
         assert_eq!(
             labels(&rows),
             [
@@ -777,7 +1164,7 @@ mod tests {
                 path(&["0", "tags"]),
             ]
         );
-        let rows = flatten(&documents, 1, &paths.into_iter().collect());
+        let rows = flatten(&documents, 1, &paths.into_iter().collect(), None);
         assert_eq!(rows.len(), 16);
         assert_eq!(rows.iter().map(|row| row.depth).max(), Some(3));
     }
@@ -809,7 +1196,7 @@ mod tests {
 
     #[test]
     fn a_row_is_one_text_with_the_key_before_the_value() {
-        let rows = flatten(&documents(), 1, &HashSet::from(["0".to_string()]));
+        let rows = flatten(&documents(), 1, &HashSet::from(["0".to_string()]), None);
         let texts: Vec<(String, usize)> = rows.iter().map(row_text).collect();
         assert_eq!(texts[0], ("#1 _id: 7 · 5 fields".to_string(), 3));
         assert_eq!(texts[2], ("status: \"PAID\"".to_string(), 8));

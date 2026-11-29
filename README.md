@@ -20,6 +20,7 @@ Heimlich is a minimalist macOS database client for MongoDB and PostgreSQL. It us
 - Run a MongoDB aggregation pipeline on a collection and see the result in pages.
 - Write MongoDB shell statements as free text. Read, insert, update, and delete documents. The editor suggests names while you type.
 - See MongoDB documents as a table, as document trees, or as JSON.
+- Edit one MongoDB document or one PostgreSQL row in the table or in the document tree.
 - Select many rows or documents and copy them as a JSON list.
 - Select text in a result with the pointer and copy it.
 - Copy the name of a sidebar element with `Cmd+C`.
@@ -151,6 +152,96 @@ You can select text in the table and in the document trees.
 - Press `Cmd+C` to copy the selected text. The text of each cell or each tree row goes on its own line.
 - If no text is selected, `Cmd+C` copies the selected rows as JSON.
 - A click, an arrow key, or a new query removes the text selection.
+
+### Edit a document or a row
+
+You can change a MongoDB document or a PostgreSQL row in the table and in the document trees. Heimlich edits only one document or one row at a time. The JSON view has no editor.
+
+Use one of these methods to start an edit:
+
+- Select one row, then press `Enter` or `Cmd+E`.
+- Right-click a row, then select **Edit Document** or **Edit Row**.
+- Select one row, then click the pencil button in the status bar.
+
+A bar above the result shows the document or the row that you edit. The bar also shows the number of changes.
+
+Change the values:
+
+- Click a value to change it. As an alternative, press `Enter` again to open the first value.
+- Press `Enter` to accept the text of a value. Press `Esc` to discard the text.
+- Press `Tab` to go to the next value. Press `Shift+Tab` to go to the previous value.
+- Right-click a value and select **Set to Null** to store a null value.
+- A changed value has a yellow background.
+
+Save or discard the changes:
+
+- Press `Cmd+S` or click **Save** to write the changes to the server.
+- Click **Cancel** to discard the changes.
+- If the server refuses a change, the bar shows the error. The edit stays open, so you can correct the value.
+- While an edit has changes, you cannot run a query, go to a different page, or edit a different row. Save or cancel first.
+
+The editor cannot add or delete a document or a row.
+
+#### MongoDB documents
+
+Heimlich can edit the documents of these queries:
+
+- A query in the fields mode.
+- A `find` statement or a `findOne` statement with no projection in the free text mode.
+
+The result of a pipeline and the result of a query with a projection are read-only.
+
+In the table, each column is a top-level field:
+
+- An object or a list shows as shell text. You can change that text.
+- Right-click a value and select **Remove Field** to delete the field.
+
+In the document tree, the document that you edit shows all its fields with these controls:
+
+- Click a field name to rename the field.
+- Click the type label of a value to select a different type, for example `Int32` or `Date`.
+- Click `+` on the document, on an object, or on a list to add a field or a list item. The new value is null until you type a value.
+- Click `×` to remove a field or a list item.
+
+Heimlich uses these rules for the text that you type:
+
+- The text keeps the type of the old value. The text `28` in a number field is a number. The text `28` in a string field is a string.
+- If a number does not fit the old number type, Heimlich uses the next larger type: `Int32`, then `Int64`, then `Double`.
+- For a null value or a new value, Heimlich reads the text as a shell value, for example `28`, `true`, `ObjectId("…")`, or `{ sku: "TEA-001" }`. Other text becomes a string.
+- Use the type label in the document tree to change the type of a value.
+- You cannot change the `_id` field.
+- You cannot change a field that has a period or a `$` character in its name. Use an update statement in the free text mode.
+
+The save operation sends one `findOneAndUpdate` command:
+
+- The command contains `$set` and `$unset` for the changed fields only.
+- The filter contains the `_id` field and the original values of the changed fields.
+- If a different client changed one of these fields, the save fails and the document stays the same. Click **Cancel**, then run the query again.
+
+#### PostgreSQL rows
+
+Heimlich can edit the rows of a statement in the form `SELECT * FROM <table>`. The statement can have `WHERE`, `ORDER BY`, `LIMIT`, and `OFFSET` clauses. The table must have a primary key. A click on a table in the tree runs a statement in this form.
+
+These results are read-only:
+
+- The result of a statement with a column list, a table alias, a join, or a group.
+- The rows of a view.
+- The rows of a table that has no primary key.
+
+Heimlich uses these rules for the text that you type:
+
+- Heimlich sends each new value as text. PostgreSQL converts the text to the type of the column.
+- Use the text format of PostgreSQL, for example `t` for a boolean value and `{a,b}` for an array.
+- If you delete all the text of a value, Heimlich stores an empty string. Select **Set to NULL** to store NULL.
+- You can change a primary key value.
+
+The save operation sends one `UPDATE` statement:
+
+- The statement changes only the columns that you changed.
+- The statement finds the row by the original values of the primary key.
+- After the save, the row shows the values that the server stored.
+- The statement does not compare the other original values. If a different client changed the same column, your value replaces that change.
+- If the table no longer has a row with that primary key, the save fails.
 
 ### Quick open
 
@@ -338,6 +429,8 @@ These are the default shortcuts.
 | `Cmd+A` | Select all rows |
 | `Shift+↑` | Extend the selection up |
 | `Shift+↓` | Extend the selection down |
+| `Enter` or `Cmd+E` | Edit the selected document or row |
+| `Cmd+S` | Save the changes of the document or row |
 | `Cmd+I` | Show the collection information |
 | `Cmd+R` | Refresh the schema |
 | `Cmd+Shift+D` | Disconnect |
@@ -386,8 +479,8 @@ cargo test
 
 Use servers that contain no important data:
 
-- The MongoDB tests write to the databases `heimlich_test_driver`, `heimlich_test_pipeline`, and `heimlich_test_shell`.
-- The PostgreSQL tests create and drop the schema `heimlich_test`.
+- The MongoDB tests write to the databases `heimlich_test_driver`, `heimlich_test_pipeline`, `heimlich_test_edit`, and `heimlich_test_shell`.
+- The PostgreSQL tests create and drop the schemas `heimlich_test` and `heimlich_test_edit`.
 - One PostgreSQL test terminates its own server connections.
 
 The other PostgreSQL tests use a protocol stub, `tests/support/fake_postgres.rs`. The stub needs no server.
@@ -443,7 +536,7 @@ The script builds the bundle and writes `dist.noindex/Heimlich-<version>-<arch>.
 
 ## Limits
 
-- Heimlich has no grid editor. Use SQL statements or the MongoDB free text mode to change data.
+- The editor changes one document or one row at a time. It cannot add or delete a document or a row. Use SQL statements or the MongoDB free text mode for these operations.
 - The free text mode accepts the methods in the table above. It does not run JavaScript, so variables, loops, and functions do not work.
 - A `find` or an `aggregate` statement shows a maximum of 1,000 documents. The pipeline mode shows a maximum of 1,000 documents for each page.
 - The SQL editor has no suggestions.

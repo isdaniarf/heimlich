@@ -29,6 +29,8 @@ actions!(
         SelectAllRows,
         ExtendSelectionUp,
         ExtendSelectionDown,
+        EditRecord,
+        SaveRecord,
         ToggleQueryMode,
         ToggleResultView,
         ExpandAll,
@@ -143,6 +145,22 @@ pub const COMMANDS: &[Command] = &[
         &["shift-down"],
         RESULT_ROWS,
         ExtendSelectionDown
+    ),
+    command!(
+        "edit_record",
+        "Results",
+        "Edit the selected document or row",
+        &["enter", "cmd-e"],
+        RESULT_ROWS,
+        EditRecord
+    ),
+    command!(
+        "save_record",
+        "Results",
+        "Save the changes of the document or row",
+        &["cmd-s"],
+        QUERY_ONLY,
+        SaveRecord
     ),
     command!(
         "collection_info",
@@ -340,6 +358,9 @@ fn menus() -> Vec<Menu> {
                 MenuItem::separator(),
                 MenuItem::action("Select All Rows", SelectAllRows),
                 MenuItem::action("Copy Selected Rows as JSON", CopyRow),
+                MenuItem::separator(),
+                MenuItem::action("Edit Selected Document or Row", EditRecord),
+                MenuItem::action("Save Changes", SaveRecord),
             ],
         ),
         menu(

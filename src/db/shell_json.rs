@@ -185,7 +185,7 @@ fn read_argument(chars: &[char], open: usize) -> Result<(Option<String>, usize),
     Ok((Some(content.trim().to_string()), start + length + 1))
 }
 
-fn normalize_date(text: &str) -> String {
+pub fn normalize_date(text: &str) -> String {
     let text = text.trim();
     let has_time = text.contains('T');
     let has_zone = text.ends_with('Z')

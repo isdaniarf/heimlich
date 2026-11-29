@@ -1,16 +1,21 @@
 use std::cmp::Ordering;
 
-use gpui_kit::base::{GlobalState, SelectableText};
-use gpui_kit::component::ActiveTheme as _;
+use gpui_kit::base::{GlobalState, SelectableText, TextSelection};
+use gpui_kit::component::input::{IndentInline, OutdentInline};
 use gpui_kit::component::menu::{PopupMenu, PopupMenuItem};
 use gpui_kit::component::table::{Column, ColumnSort, TableDelegate, TableState};
+use gpui_kit::component::ActiveTheme as _;
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::{
-    App, ClipboardItem, Context, Div, InteractiveElement as _, IntoElement, Modifiers, MouseButton,
-    MouseDownEvent, ParentElement as _, SharedString, Stateful, Styled as _, Window, div, px,
+    AnyElement, App, ClipboardItem, Context, Div, Entity, InteractiveElement as _, IntoElement,
+    Modifiers, MouseButton, MouseDownEvent, ParentElement as _, SharedString, Stateful, Styled as _,
+    Window, div, px,
 };
+use mongodb::bson::Document;
 
 use crate::db::QueryOutput;
+use crate::db::mongo::{cell_text, pretty_document};
+use crate::ui::edit::{EditState, Slot, field_editor};
 
 const MAX_CELL_CHARS: usize = 240;
 const WIDTH_SAMPLE_ROWS: usize = 200;
@@ -51,6 +56,7 @@ impl Cell {
 }
 
 struct Row {
+    source: usize,
     cells: Vec<Option<Cell>>,
     document: Option<String>,
     marked: bool,
@@ -62,6 +68,8 @@ pub struct ResultDelegate {
     columns: Vec<Column>,
     rows: Vec<Row>,
     anchor: Option<usize>,
+    edit: Option<Entity<EditState>>,
+    menu_cell: Option<(usize, usize)>,
 }
 
 pub fn json_list(values: Vec<serde_json::Value>) -> Option<String> {
@@ -87,29 +95,242 @@ pub fn copy_label(count: usize, noun: &str) -> String {
 }
 
 impl ResultDelegate {
+    pub fn new(edit: Entity<EditState>) -> Self {
+        Self {
+            edit: Some(edit),
+            ..Self::default()
+        }
+    }
+
     pub fn set_output(&mut self, output: QueryOutput) {
         let mut documents = output.documents.into_iter();
         self.rows = output
             .rows
             .into_iter()
-            .map(|cells| Row {
+            .enumerate()
+            .map(|(source, cells)| Row {
+                source,
                 cells: cells.into_iter().map(|cell| cell.map(Cell::new)).collect(),
                 document: documents.next(),
                 marked: false,
             })
             .collect();
         self.anchor = None;
+        self.menu_cell = None;
         self.names = output.columns.into_iter().map(SharedString::from).collect();
-        self.columns = self
+        self.columns = (0..self.names.len()).map(|index| self.new_column(index)).collect();
+    }
+
+    fn new_column(&self, index: usize) -> Column {
+        let name = &self.names[index];
+        Column::new(format!("column-{index}"), name.clone())
+            .width(px(self.column_width(index, name)))
+            .sortable()
+    }
+
+    pub fn source(&self, row_ix: usize) -> Option<usize> {
+        self.rows.get(row_ix).map(|row| row.source)
+    }
+
+    pub fn row_of(&self, source: usize) -> Option<usize> {
+        self.rows.iter().position(|row| row.source == source)
+    }
+
+    pub fn cells(&self, source: usize) -> Option<Vec<Option<String>>> {
+        let row = &self.rows[self.row_of(source)?];
+        Some(
+            row.cells
+                .iter()
+                .map(|cell| cell.as_ref().map(|cell| cell.value.to_string()))
+                .collect(),
+        )
+    }
+
+    pub fn replace_cells(&mut self, source: usize, cells: Vec<Option<String>>) {
+        let count = self.names.len();
+        let Some(row_ix) = self.row_of(source) else {
+            return;
+        };
+        let mut cells: Vec<Option<Cell>> = cells.into_iter().map(|cell| cell.map(Cell::new)).collect();
+        cells.resize(count, None);
+        self.rows[row_ix].cells = cells;
+    }
+
+    pub fn replace_document(&mut self, source: usize, document: &Document) -> bool {
+        let Some(row_ix) = self.row_of(source) else {
+            return false;
+        };
+        let known = self.names.len();
+        for key in document.keys() {
+            if !self.names.iter().any(|name| name.as_ref() == key.as_str()) {
+                self.names.push(key.clone().into());
+            }
+        }
+        let count = self.names.len();
+        for row in &mut self.rows {
+            row.cells.resize(count, None);
+        }
+        let cells = self
             .names
             .iter()
-            .enumerate()
-            .map(|(index, name)| {
-                Column::new(format!("column-{index}"), name.clone())
-                    .width(px(self.column_width(index, name)))
-                    .sortable()
-            })
+            .map(|name| document.get(name.as_ref()).and_then(cell_text).map(Cell::new))
             .collect();
+        let row = &mut self.rows[row_ix];
+        row.cells = cells;
+        row.document = Some(pretty_document(document.clone()));
+        for index in known..count {
+            let column = self.new_column(index);
+            self.columns.push(column);
+        }
+        count > known
+    }
+
+    fn edit_at<'a>(&self, row_ix: usize, cx: &'a App) -> Option<(Entity<EditState>, &'a EditState)> {
+        let edit = self.edit.as_ref()?;
+        let state = edit.read(cx);
+        let index = state.index()?;
+        (self.source(row_ix) == Some(index)).then(|| (edit.clone(), state))
+    }
+
+    fn slot(&self, col_ix: usize, state: &EditState) -> Option<Slot> {
+        let name = self.names.get(col_ix)?;
+        Some(if state.is_document_target() {
+            Slot::Value(vec![name.to_string()])
+        } else {
+            Slot::Cell(col_ix)
+        })
+    }
+
+    fn column_of(&self, slot: &Slot) -> Option<usize> {
+        match slot {
+            Slot::Cell(col_ix) => Some(*col_ix),
+            Slot::Value(path) | Slot::Key(path) => {
+                let [name] = path.as_slice() else {
+                    return None;
+                };
+                self.names.iter().position(|other| other.as_ref() == name.as_str())
+            }
+        }
+    }
+
+    fn editable_slot(&self, col_ix: usize, state: &EditState) -> Option<Slot> {
+        let slot = self.slot(col_ix, state)?;
+        state.draft()?.check(&slot).is_ok().then_some(slot)
+    }
+
+    pub fn shows_slot(&self, slot: &Slot) -> bool {
+        !matches!(slot, Slot::Key(_)) && self.column_of(slot).is_some()
+    }
+
+    pub fn first_slot(&self, state: &EditState) -> Option<Slot> {
+        (0..self.names.len()).find_map(|col_ix| self.editable_slot(col_ix, state))
+    }
+
+    fn next_slot(&self, state: &EditState, forward: bool) -> Option<(usize, Slot)> {
+        let mut col_ix = state.last_slot().and_then(|slot| self.column_of(slot))?;
+        loop {
+            col_ix = if forward { col_ix + 1 } else { col_ix.checked_sub(1)? };
+            if col_ix >= self.names.len() {
+                return None;
+            }
+            if let Some(slot) = self.editable_slot(col_ix, state) {
+                return Some((col_ix, slot));
+            }
+        }
+    }
+
+    fn draft_text(&self, col_ix: usize, state: &EditState) -> Option<String> {
+        let draft = state.draft()?;
+        match draft.row() {
+            Some(cells) => cells.get(col_ix)?.clone(),
+            None => draft
+                .value(&[self.names.get(col_ix)?.to_string()])
+                .and_then(cell_text),
+        }
+    }
+
+    fn activate(table: &mut TableState<Self>, col_ix: usize, window: &mut Window, cx: &mut Context<TableState<Self>>) {
+        let Some(edit) = table.delegate().edit.clone() else {
+            return;
+        };
+        let Some(slot) = table.delegate().slot(col_ix, edit.read(cx)) else {
+            return;
+        };
+        edit.update(cx, |edit, cx| edit.activate(slot, window, cx));
+    }
+
+    fn step_input(table: &mut TableState<Self>, forward: bool, window: &mut Window, cx: &mut Context<TableState<Self>>) {
+        let Some(edit) = table.delegate().edit.clone() else {
+            return;
+        };
+        if !edit.update(cx, |edit, cx| edit.commit(cx)) {
+            return;
+        }
+        match table.delegate().next_slot(edit.read(cx), forward) {
+            Some((col_ix, slot)) => {
+                edit.update(cx, |edit, cx| edit.activate(slot, window, cx));
+                table.scroll_to_col(col_ix, cx);
+            }
+            None => edit.update(cx, |edit, cx| edit.release(cx)),
+        }
+    }
+
+    fn render_edit_cell(
+        &self,
+        row_ix: usize,
+        col_ix: usize,
+        edit: Entity<EditState>,
+        state: &EditState,
+        cx: &Context<TableState<Self>>,
+    ) -> AnyElement {
+        let slot = self.slot(col_ix, state);
+        if let Some(input) = slot.as_ref().and_then(|slot| state.input_for(slot)) {
+            return field_editor(&input, &edit)
+                .size_full()
+                .on_action(cx.listener(|table, _: &IndentInline, window, cx| {
+                    Self::step_input(table, true, window, cx)
+                }))
+                .on_action(cx.listener(|table, _: &OutdentInline, window, cx| {
+                    Self::step_input(table, false, window, cx)
+                }))
+                .into_any_element();
+        }
+        let text = self.draft_text(col_ix, state).map(|text| Cell::new(text).shown().clone());
+        let changed = slot.as_ref().is_some_and(|slot| state.is_changed(slot));
+        let editable = self.editable_slot(col_ix, state).is_some();
+        div()
+            .id(("edit-cell", col_ix))
+            .size_full()
+            .flex()
+            .items_center()
+            .overflow_hidden()
+            .rounded_sm()
+            .when(editable, |this| this.cursor_text())
+            .when(changed, |this| this.bg(cx.theme().warning.opacity(0.28)))
+            .when(text.is_none(), |this| {
+                this.text_color(cx.theme().muted_foreground.opacity(0.7))
+            })
+            .on_mouse_down(
+                MouseButton::Left,
+                cx.listener(move |table, _: &MouseDownEvent, window, cx| {
+                    cx.stop_propagation();
+                    TextSelection::clear(window, cx);
+                    Self::activate(table, col_ix, window, cx);
+                }),
+            )
+            .on_mouse_down(
+                MouseButton::Right,
+                cx.listener(move |table, _: &MouseDownEvent, _, _| {
+                    table.delegate_mut().menu_cell = Some((row_ix, col_ix));
+                }),
+            )
+            .child(
+                div()
+                    .flex_shrink_0()
+                    .whitespace_nowrap()
+                    .child(text.unwrap_or_else(|| SharedString::new_static("NULL"))),
+            )
+            .into_any_element()
     }
 
     pub fn clear(&mut self) {
@@ -241,6 +462,44 @@ impl ResultDelegate {
         }
     }
 
+    fn edit_menu(&mut self, row_ix: usize, count: usize, menu: PopupMenu, cx: &App) -> PopupMenu {
+        let cell = self.menu_cell.take().filter(|(row, _)| *row == row_ix);
+        let (Some(edit), Some(source)) = (self.edit.clone(), self.source(row_ix)) else {
+            return menu;
+        };
+        let state = edit.read(cx);
+        if state.target().is_none() || count != 1 {
+            return menu;
+        }
+        let documents = state.is_document_target();
+        if state.index() != Some(source) {
+            let label = if documents { "Edit Document" } else { "Edit Row" };
+            return menu
+                .item(PopupMenuItem::new(label).on_click(move |_, _, cx| {
+                    edit.update(cx, |edit, cx| edit.request_start(source, cx));
+                }))
+                .separator();
+        }
+        let Some(slot) = cell.and_then(|(_, col_ix)| self.editable_slot(col_ix, state)) else {
+            return menu;
+        };
+        let set_null = {
+            let (edit, slot) = (edit.clone(), slot.clone());
+            PopupMenuItem::new(if documents { "Set to Null" } else { "Set to NULL" }).on_click(move |_, _, cx| {
+                edit.update(cx, |edit, cx| edit.set_null(slot.clone(), cx));
+            })
+        };
+        let menu = menu.item(set_null);
+        match slot {
+            Slot::Value(path) if state.draft().is_some_and(|draft| draft.value(&path).is_some()) => menu
+                .item(PopupMenuItem::new("Remove Field").on_click(move |_, _, cx| {
+                    edit.update(cx, |edit, cx| edit.remove(path.clone(), cx));
+                }))
+                .separator(),
+            _ => menu.separator(),
+        }
+    }
+
     fn rows_for_menu(&self, row_ix: usize) -> Vec<usize> {
         if self.is_marked(row_ix) {
             self.marked_rows()
@@ -305,9 +564,11 @@ impl TableDelegate for ResultDelegate {
         cx: &mut Context<TableState<Self>>,
     ) -> Stateful<Div> {
         let marked = self.is_marked(row_ix);
+        let editing = self.edit_at(row_ix, cx).is_some();
         div()
             .id(("row", row_ix))
             .when(marked, |row| row.bg(cx.theme().tokens.table_active))
+            .when(editing, |row| row.bg(cx.theme().info.opacity(0.16)))
             .on_mouse_down(
                 MouseButton::Left,
                 cx.listener(move |table, event: &MouseDownEvent, _, cx| {
@@ -343,6 +604,9 @@ impl TableDelegate for ResultDelegate {
         _: &mut Window,
         cx: &mut Context<TableState<Self>>,
     ) -> impl IntoElement {
+        if let Some((edit, state)) = self.edit_at(row_ix, cx) {
+            return self.render_edit_cell(row_ix, col_ix, edit, state, cx);
+        }
         let cell = self
             .rows
             .get(row_ix)
@@ -366,6 +630,7 @@ impl TableDelegate for ResultDelegate {
                     .whitespace_nowrap()
                     .child(SelectableText::new(("cell", order), text).document_order(order as u64)),
             )
+            .into_any_element()
     }
 
     fn cell_label(&self, row_ix: usize, col_ix: usize, _: &App) -> Option<SharedString> {
@@ -378,9 +643,10 @@ impl TableDelegate for ResultDelegate {
         row_ix: usize,
         menu: PopupMenu,
         _: &mut Window,
-        _: &mut Context<TableState<Self>>,
+        cx: &mut Context<TableState<Self>>,
     ) -> PopupMenu {
         let rows = self.rows_for_menu(row_ix);
+        let menu = self.edit_menu(row_ix, rows.len(), menu, cx);
         let Some(json) = self.rows_json(&rows) else {
             return menu;
         };

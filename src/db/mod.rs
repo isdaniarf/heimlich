@@ -1,3 +1,4 @@
+pub mod edit;
 pub mod mongo;
 pub mod mongo_shell;
 pub mod postgres;
@@ -172,6 +173,33 @@ impl Session {
 
     pub async fn aggregate(&self, request: AggregateRequest) -> Result<QueryOutput, DbError> {
         self.as_mongo()?.aggregate(request).await
+    }
+
+    pub async fn update_document(
+        &self,
+        database: &str,
+        collection: &str,
+        filter: mongodb::bson::Document,
+        update: mongodb::bson::Document,
+    ) -> Result<Option<mongodb::bson::Document>, DbError> {
+        self.as_mongo()?
+            .update_document(database, collection, filter, update)
+            .await
+    }
+
+    pub async fn primary_key(&self, table: &str) -> Result<Vec<String>, DbError> {
+        self.as_postgres()?.primary_key(table).await
+    }
+
+    pub async fn update_row(&self, sql: &str) -> Result<Option<Vec<Option<String>>>, DbError> {
+        self.as_postgres()?.update_row(sql).await
+    }
+
+    pub fn as_postgres(&self) -> Result<&postgres::PgSession, DbError> {
+        match self {
+            Session::Postgres(session) => Ok(session),
+            Session::Mongo(_) => Err(DbError::new("This connection is not a PostgreSQL connection.")),
+        }
     }
 
     pub fn as_mongo(&self) -> Result<&mongo::MongoSession, DbError> {

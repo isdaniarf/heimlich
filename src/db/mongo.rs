@@ -4,7 +4,7 @@ use futures::TryStreamExt as _;
 use mongodb::Client;
 use mongodb::bson::{Bson, Document, doc};
 use mongodb::error::{Error, ErrorKind};
-use mongodb::options::ClientOptions;
+use mongodb::options::{ClientOptions, ReturnDocument};
 
 use super::mongo_shell::{FindSpec, IndexTarget, Op, ShellCommand, Statement, UpdateSpec};
 use super::{DbError, DbObject, Namespace, ObjectKind, QueryOutput};
@@ -168,6 +168,22 @@ impl MongoSession {
             output.summary = "The pipeline wrote its result to a collection.".to_string();
         }
         Ok(output)
+    }
+
+    pub async fn update_document(
+        &self,
+        database: &str,
+        collection: &str,
+        filter: Document,
+        update: Document,
+    ) -> Result<Option<Document>, DbError> {
+        self.client
+            .database(database)
+            .collection::<Document>(collection)
+            .find_one_and_update(filter, update)
+            .return_document(ReturnDocument::After)
+            .await
+            .map_err(to_error)
     }
 
     pub async fn run_statement(
@@ -832,7 +848,7 @@ pub fn documents_to_output(documents: Vec<Document>, skip: u64) -> QueryOutput {
     }
 }
 
-fn cell_text(value: &Bson) -> Option<String> {
+pub fn cell_text(value: &Bson) -> Option<String> {
     match value {
         Bson::Null | Bson::Undefined => None,
         Bson::String(text) => Some(text.clone()),

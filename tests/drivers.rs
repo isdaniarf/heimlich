@@ -1,6 +1,7 @@
 use std::sync::Arc;
 use std::time::Duration;
 
+use heimlich::db::edit::{document_update, row_update, single_table};
 use heimlich::db::mongo::Page;
 use heimlich::db::mongo_shell::parse_script;
 use heimlich::db::postgres::browse_sql;
@@ -182,6 +183,83 @@ fn mongo_session_runs_a_pipeline_in_pages() {
         assert!(!error.connection_lost, "{error}");
         assert!(error.message.contains("$badStage"), "{error}");
 
+        client.database(database).drop().await.unwrap();
+    });
+}
+
+#[test]
+fn mongo_session_saves_an_edited_document() {
+    let Some(uri) = mongo_uri() else { return };
+    runtime().block_on(async {
+        let database = "heimlich_test_edit";
+        let client = mongodb::Client::with_uri_str(&uri).await.unwrap();
+        client.database(database).drop().await.unwrap();
+        let orders = client.database(database).collection::<Document>("orders");
+        orders
+            .insert_one(doc! {
+                "_id": 1,
+                "status": "OPEN",
+                "total": 10,
+                "customer": { "name": "Ana" },
+                "note": mongodb::bson::Bson::Null,
+            })
+            .await
+            .unwrap();
+        let session = Session::connect(DbKind::Mongodb, &uri).await.unwrap();
+        let original = session
+            .find(find(database, "orders", "", "", 0, 5))
+            .await
+            .unwrap()
+            .bson
+            .remove(0);
+
+        let mut draft = original.clone();
+        draft.insert("status", "PAID");
+        draft.remove("note");
+        draft.insert("extra", 5_i64);
+        draft.get_document_mut("customer").unwrap().insert("city", "Bandung");
+        let plan = document_update(&original, &draft).unwrap().unwrap();
+        let saved = session
+            .update_document(database, "orders", plan.filter.clone(), plan.update.clone())
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            saved,
+            doc! {
+                "_id": 1,
+                "status": "PAID",
+                "total": 10,
+                "customer": { "name": "Ana", "city": "Bandung" },
+                "extra": 5_i64,
+            }
+        );
+        let stale = session
+            .update_document(database, "orders", plan.filter, plan.update)
+            .await
+            .unwrap();
+        assert_eq!(stale, None);
+
+        orders
+            .update_one(doc! { "_id": 1 }, doc! { "$set": { "total": 99 } })
+            .await
+            .unwrap();
+        let mut draft = saved.clone();
+        draft.insert("status", "SHIPPED");
+        let plan = document_update(&saved, &draft).unwrap().unwrap();
+        let merged = session
+            .update_document(database, "orders", plan.filter, plan.update)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(merged.get_str("status"), Ok("SHIPPED"));
+        assert_eq!(merged.get_i32("total"), Ok(99));
+
+        let error = session
+            .update_document(database, "orders", doc! { "_id": 1 }, doc! { "$rename": { "status": "_id" } })
+            .await
+            .unwrap_err();
+        assert!(!error.connection_lost, "{error}");
         client.database(database).drop().await.unwrap();
     });
 }
@@ -409,6 +487,103 @@ fn postgres_session_lists_and_queries_tables() {
         assert!(error.message.contains("cancel"), "{error}");
 
         session.run_sql("DROP SCHEMA heimlich_test CASCADE").await.unwrap();
+    });
+}
+
+#[test]
+fn postgres_session_saves_an_edited_row() {
+    let Some(uri) = postgres_uri() else { return };
+    runtime().block_on(async {
+        let session = Session::connect(DbKind::Postgres, &uri).await.unwrap();
+        session
+            .run_sql(
+                "DROP SCHEMA IF EXISTS heimlich_test_edit CASCADE; \
+                 CREATE SCHEMA heimlich_test_edit; \
+                 CREATE TABLE heimlich_test_edit.orders (id int PRIMARY KEY, status text, total numeric(10,2), tags text[], profile jsonb, placed_at timestamptz, note text); \
+                 CREATE TABLE heimlich_test_edit.\"Order Lines\" (order_id int, line int, sku text, PRIMARY KEY (line, order_id)); \
+                 CREATE TABLE heimlich_test_edit.log (message text); \
+                 CREATE VIEW heimlich_test_edit.open_orders AS SELECT * FROM heimlich_test_edit.orders WHERE status = 'OPEN'; \
+                 INSERT INTO heimlich_test_edit.orders VALUES (1, 'OPEN', 10, NULL, NULL, NULL, 'first'), (2, 'OPEN', 20, NULL, NULL, NULL, NULL); \
+                 INSERT INTO heimlich_test_edit.\"Order Lines\" VALUES (1, 1, 'TEA'), (1, 2, 'CUP');",
+            )
+            .await
+            .unwrap();
+
+        let key = |table: &'static str| session.primary_key(table);
+        assert_eq!(key("heimlich_test_edit.orders").await.unwrap(), ["id"]);
+        assert_eq!(
+            key("\"heimlich_test_edit\".\"Order Lines\"").await.unwrap(),
+            ["line", "order_id"]
+        );
+        assert!(key("heimlich_test_edit.log").await.unwrap().is_empty());
+        assert!(key("heimlich_test_edit.open_orders").await.unwrap().is_empty());
+        let error = key("heimlich_test_edit.nope").await.unwrap_err();
+        assert!(!error.connection_lost, "{error}");
+
+        let sql = "SELECT * FROM heimlich_test_edit.orders ORDER BY id";
+        let table = single_table(sql).unwrap();
+        assert_eq!(table, "heimlich_test_edit.orders");
+        let output = session.run_sql(sql).await.unwrap();
+        let keys = session.primary_key(&table).await.unwrap();
+        let original = output.rows[0].clone();
+        let mut draft = original.clone();
+        draft[1] = Some("PA'ID \\ done".to_string());
+        draft[2] = Some("12.5".to_string());
+        draft[3] = Some("{a,\"b c\"}".to_string());
+        draft[4] = Some("{\"tier\": \"gold\"}".to_string());
+        draft[5] = Some("2026-03-01 10:00:00+00".to_string());
+        draft[6] = None;
+        let statement = row_update(&table, &output.columns, &keys, &original, &draft)
+            .unwrap()
+            .unwrap();
+        let saved = session.update_row(&statement).await.unwrap().unwrap();
+        assert_eq!(saved.len(), 7);
+        assert_eq!(saved[0].as_deref(), Some("1"));
+        assert_eq!(saved[1].as_deref(), Some("PA'ID \\ done"));
+        assert_eq!(saved[2].as_deref(), Some("12.50"));
+        assert_eq!(saved[3].as_deref(), Some("{a,\"b c\"}"));
+        assert_eq!(saved[4].as_deref(), Some("{\"tier\": \"gold\"}"));
+        assert!(saved[5].as_deref().is_some_and(|text| text.starts_with("2026-03-01")));
+        assert_eq!(saved[6], None);
+
+        let mut renumbered = saved.clone();
+        renumbered[0] = Some("7".to_string());
+        let statement = row_update(&table, &output.columns, &keys, &saved, &renumbered)
+            .unwrap()
+            .unwrap();
+        let moved = session.update_row(&statement).await.unwrap().unwrap();
+        assert_eq!(moved[0].as_deref(), Some("7"));
+        assert_eq!(session.update_row(&statement).await.unwrap(), None);
+
+        let mut bad = moved.clone();
+        bad[2] = Some("many".to_string());
+        let statement = row_update(&table, &output.columns, &keys, &moved, &bad)
+            .unwrap()
+            .unwrap();
+        let error = session.update_row(&statement).await.unwrap_err();
+        assert!(!error.connection_lost, "{error}");
+        assert!(error.message.contains("numeric"), "{error}");
+        session.ping().await.unwrap();
+
+        let lines = "SELECT * FROM \"heimlich_test_edit\".\"Order Lines\" WHERE line = 2";
+        let table = single_table(lines).unwrap();
+        let output = session.run_sql(lines).await.unwrap();
+        let keys = session.primary_key(&table).await.unwrap();
+        let original = output.rows[0].clone();
+        let mut draft = original.clone();
+        draft[2] = Some("MUG".to_string());
+        let statement = row_update(&table, &output.columns, &keys, &original, &draft)
+            .unwrap()
+            .unwrap();
+        let saved = session.update_row(&statement).await.unwrap().unwrap();
+        assert_eq!(saved, [Some("1".to_string()), Some("2".to_string()), Some("MUG".to_string())]);
+        let other = session
+            .run_sql("SELECT sku FROM heimlich_test_edit.\"Order Lines\" WHERE line = 1")
+            .await
+            .unwrap();
+        assert_eq!(other.rows[0][0].as_deref(), Some("TEA"));
+
+        session.run_sql("DROP SCHEMA heimlich_test_edit CASCADE").await.unwrap();
     });
 }
 

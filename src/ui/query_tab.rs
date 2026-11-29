@@ -20,12 +20,14 @@ use gpui_kit::{
     SharedString, StatefulInteractiveElement as _, Styled as _, Subscription, Task, Window, div,
     px,
 };
+use mongodb::bson::{Bson, Document};
 use tokio::task::{AbortHandle, JoinError};
 
 use crate::actions::{
-    CancelQuery, CopyRow, ExtendSelectionDown, ExtendSelectionUp, QUERY_CONTEXT, RunQuery,
-    SelectAllRows, key_hint,
+    CancelQuery, CopyRow, EditRecord, ExtendSelectionDown, ExtendSelectionUp, QUERY_CONTEXT,
+    RunQuery, SaveRecord, SelectAllRows, key_hint,
 };
+use crate::db::edit::{ID_FIELD, single_table};
 use crate::db::mongo::{MAX_FIND_LIMIT, Page, writes_collection};
 use crate::db::mongo_shell::{
     Statement, aggregate_pipeline, aggregate_statement, fields_pipeline, find_fields, find_statement,
@@ -38,11 +40,13 @@ use crate::model::{DbKind, database_in_uri};
 use crate::prefs::{MongoQueryMode, ResultView};
 use crate::state::{AppEvent, AppState, Status};
 use crate::ui::doc_tree::DocTree;
+use crate::ui::edit::{EditEvent, EditState, EditTarget, Record, SavePlan};
 use crate::ui::mongo_complete::{MongoCompletion, highlight_match};
 use crate::ui::result_table::ResultDelegate;
 use crate::ui::{status_dot, status_label};
 
 const BROWSE_LIMIT: usize = 200;
+const EDIT_ERROR_MAX_HEIGHT: f32 = 96.;
 
 pub enum TabTarget {
     Blank,
@@ -91,6 +95,7 @@ struct Outcome {
     output: QueryOutput,
     database: Option<String>,
     schema_changed: bool,
+    edit: Option<EditTarget>,
 }
 
 impl From<QueryOutput> for Outcome {
@@ -99,8 +104,14 @@ impl From<QueryOutput> for Outcome {
             output,
             database: None,
             schema_changed: false,
+            edit: None,
         }
     }
+}
+
+enum Saved {
+    Document(Document),
+    Row(Vec<Option<String>>),
 }
 
 enum Run {
@@ -129,6 +140,8 @@ pub struct QueryTab {
     view: ResultView,
     detail: Entity<EditorState>,
     detail_visible: bool,
+    edit: Entity<EditState>,
+    save_task: Option<Task<()>>,
     run: Run,
     title: SharedString,
     pending_run: bool,
@@ -294,8 +307,24 @@ async fn run_shell(
                 error
             })?;
         outcome.schema_changed |= statement.changes_schema();
+        if index + 1 == count {
+            outcome.edit = statement
+                .editable_find()
+                .map(|(other, collection)| EditTarget::Mongo {
+                    database: other.map_or_else(|| database.clone(), str::to_string),
+                    collection: collection.to_string(),
+                });
+        }
     }
     Ok(outcome)
+}
+
+async fn sql_target(session: &Session, sql: &str, output: &QueryOutput) -> Option<EditTarget> {
+    let table = single_table(sql)?;
+    let key_columns = session.primary_key(&table).await.ok()?;
+    let in_result = |key: &String| output.columns.iter().filter(|column| *column == key).count() == 1;
+    (!key_columns.is_empty() && key_columns.iter().all(in_result))
+        .then_some(EditTarget::Sql { table, key_columns })
 }
 
 impl QueryTab {
@@ -308,12 +337,18 @@ impl QueryTab {
         cx: &mut Context<Self>,
     ) -> Self {
         let mut subscriptions = Vec::new();
+        let edit = cx.new(|_| EditState::default());
+        subscriptions.push(cx.subscribe_in(&edit, window, Self::on_edit_event));
+        subscriptions.push(cx.observe(&edit, |this, _, cx| {
+            this.table.update(cx, |_, cx| cx.notify());
+            cx.notify();
+        }));
         let table = cx.new(|cx| {
-            TableState::new(ResultDelegate::default(), window, cx).select_on_modifier_click(false)
+            TableState::new(ResultDelegate::new(edit.clone()), window, cx).select_on_modifier_click(false)
         });
         subscriptions.push(cx.subscribe_in(&table, window, Self::on_table_event));
         subscriptions.push(cx.subscribe_in(&app, window, Self::on_app_event));
-        let tree = cx.new(DocTree::new);
+        let tree = cx.new(|cx| DocTree::new(edit.clone(), cx));
         subscriptions.push(cx.observe(&tree, |_, _, cx| cx.notify()));
         let json = cx.new(|cx| {
             EditorState::new(window, cx)
@@ -450,6 +485,8 @@ impl QueryTab {
             view: prefs.mongo_result_view,
             detail,
             detail_visible: false,
+            edit,
+            save_task: None,
             run: Run::Idle,
             title,
             pending_run: false,
@@ -797,7 +834,28 @@ impl QueryTab {
         }
     }
 
+    fn noun(&self) -> &'static str {
+        if self.is_mongo() { "document" } else { "row" }
+    }
+
+    fn notice(&self, text: impl Into<SharedString>, error: bool, cx: &mut Context<Self>) {
+        self.app.update(cx, |app, cx| app.notice(text, error, cx));
+    }
+
+    fn has_unsaved_changes(&self, cx: &mut Context<Self>) -> bool {
+        let state = self.edit.read(cx);
+        if !(state.is_dirty() || state.is_saving() || state.has_input()) {
+            return false;
+        }
+        let noun = self.noun();
+        self.notice(format!("Save or cancel the changes of the {noun} first."), true, cx);
+        true
+    }
+
     pub fn run(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.has_unsaved_changes(cx) {
+            return;
+        }
         if let Mode::Mongo(inputs) = &mut self.mode {
             inputs.skip = 0;
             inputs.ran_shell = None;
@@ -806,6 +864,9 @@ impl QueryTab {
     }
 
     fn page(&mut self, forward: bool, window: &mut Window, cx: &mut Context<Self>) {
+        if self.has_unsaved_changes(cx) {
+            return;
+        }
         if let Mode::Mongo(inputs) = &mut self.mode {
             inputs.skip = if forward {
                 inputs.skip.saturating_add(inputs.page_size)
@@ -821,6 +882,7 @@ impl QueryTab {
             return;
         }
         TextSelection::clear(window, cx);
+        self.edit.update(cx, |edit, cx| edit.close(cx));
         let request = match self.build_request(cx) {
             Ok(request) => request,
             Err(message) => {
@@ -875,14 +937,29 @@ impl QueryTab {
         let worker = session.clone();
         let handle = db::runtime().spawn(async move {
             match request {
-                Request::Sql(sql) => worker.run_sql(&sql).await.map(Outcome::from),
-                Request::Find(find) => worker.find(find).await.map(Outcome::from),
+                Request::Sql(sql) => {
+                    let output = worker.run_sql(&sql).await?;
+                    let edit = sql_target(&worker, &sql, &output).await;
+                    Ok(Outcome {
+                        edit,
+                        ..Outcome::from(output)
+                    })
+                }
+                Request::Find(find) => {
+                    let edit = Some(EditTarget::Mongo {
+                        database: find.database.clone(),
+                        collection: find.collection.clone(),
+                    });
+                    worker.find(find).await.map(|output| Outcome {
+                        edit,
+                        ..Outcome::from(output)
+                    })
+                }
                 Request::Aggregate(aggregate) => {
                     let schema_changed = writes_collection(&aggregate.pipeline);
                     worker.aggregate(aggregate).await.map(|output| Outcome {
-                        output,
-                        database: None,
                         schema_changed,
+                        ..Outcome::from(output)
                     })
                 }
                 Request::Shell {
@@ -945,9 +1022,13 @@ impl QueryTab {
                     mut output,
                     database,
                     schema_changed,
+                    edit,
                 } = outcome;
                 let summary = SharedString::from(output.summary.clone());
                 let rows = output.rows.len();
+                let columns = output.columns.clone();
+                self.edit
+                    .update(cx, |state, cx| state.set_target(edit, columns, cx));
                 let documents = std::mem::take(&mut output.bson);
                 let first_number = output.offset + 1;
                 self.tree
@@ -1005,6 +1086,244 @@ impl QueryTab {
     pub fn cancel(&mut self, cx: &mut Context<Self>) {
         self.pending_run = false;
         self.stop("The query was stopped.", true, cx);
+    }
+
+    fn read_only_reason(&self) -> &'static str {
+        if self.is_mongo() {
+            "Heimlich can edit only the documents of a find query that has no projection."
+        } else {
+            "Heimlich can edit only the rows of SELECT * FROM one table that has a primary key."
+        }
+    }
+
+    fn focus_results(&self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.shows_tree(cx) {
+            self.tree.focus_handle(cx).focus(window, cx);
+        } else if !self.shows_json(cx) {
+            self.table.focus_handle(cx).focus(window, cx);
+        }
+    }
+
+    fn selected_index(&self, cx: &App) -> Option<usize> {
+        if self.shows_tree(cx) {
+            return self.tree.read(cx).single_selected();
+        }
+        let table = self.table.read(cx);
+        let delegate = table.delegate();
+        let mut rows = delegate.marked_rows();
+        if rows.is_empty() {
+            rows.extend(table.selected_row());
+        }
+        match rows.as_slice() {
+            [row_ix] => delegate.source(*row_ix),
+            _ => None,
+        }
+    }
+
+    fn edit_selected(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.edit.read(cx).has_input() {
+            return;
+        }
+        if self.shows_json(cx) {
+            cx.propagate();
+            return;
+        }
+        let Some(index) = self.selected_index(cx) else {
+            let noun = self.noun();
+            self.notice(format!("Select one {noun} first."), true, cx);
+            return;
+        };
+        if self.edit.read(cx).index() == Some(index) {
+            self.activate_field(window, cx);
+        } else {
+            self.start_edit(index, window, cx);
+        }
+    }
+
+    fn start_edit(&mut self, index: usize, window: &mut Window, cx: &mut Context<Self>) {
+        let state = self.edit.read(cx);
+        if state.index() == Some(index) {
+            return;
+        }
+        let noun = self.noun();
+        let problem = if self.is_running() {
+            Some("Wait until the query is complete.".to_string())
+        } else if state.target().is_none() {
+            Some(self.read_only_reason().to_string())
+        } else if state.is_dirty() || state.is_saving() || state.has_input() {
+            Some(format!("Save or cancel the changes of the current {noun} first."))
+        } else {
+            None
+        };
+        if let Some(problem) = problem {
+            self.notice(problem, true, cx);
+            return;
+        }
+        let record = if state.is_document_target() {
+            match self.tree.read(cx).document(index) {
+                Some(Bson::Document(document)) if !document.contains_key(ID_FIELD) => {
+                    self.notice("The document has no _id field, so Heimlich cannot save changes to it.", true, cx);
+                    return;
+                }
+                document => document.cloned().map(Record::Document),
+            }
+        } else {
+            self.table.read(cx).delegate().cells(index).map(Record::Row)
+        };
+        let Some(record) = record else {
+            return;
+        };
+        self.edit
+            .update(cx, |edit, cx| edit.start(index, record, cx));
+        self.focus_results(window, cx);
+    }
+
+    fn activate_field(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let state = self.edit.read(cx);
+        let slot = if self.shows_tree(cx) {
+            let tree = self.tree.read(cx);
+            state
+                .last_slot()
+                .filter(|slot| tree.shows_slot(slot))
+                .cloned()
+                .or_else(|| tree.first_slot())
+        } else {
+            let delegate = self.table.read(cx).delegate();
+            state
+                .last_slot()
+                .filter(|slot| delegate.shows_slot(slot))
+                .cloned()
+                .or_else(|| delegate.first_slot(state))
+        };
+        if let Some(slot) = slot {
+            self.edit
+                .update(cx, |edit, cx| edit.activate(slot, window, cx));
+        }
+    }
+
+    fn save_edit(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(index) = self.edit.read(cx).index() else {
+            cx.propagate();
+            return;
+        };
+        let Some(plan) = self.edit.update(cx, |edit, cx| edit.save_plan(cx)) else {
+            if !self.edit.read(cx).is_open() {
+                let noun = self.noun();
+                self.notice(format!("The {noun} has no changes."), false, cx);
+                self.focus_results(window, cx);
+            }
+            return;
+        };
+        let Some(session) = self.app.read(cx).session(&self.conn_id) else {
+            self.edit.update(cx, |edit, cx| {
+                edit.fail("The connection is closed. Connect again, then save the changes.", cx)
+            });
+            return;
+        };
+        let handle = db::runtime().spawn(async move {
+            match plan {
+                SavePlan::Document {
+                    database,
+                    collection,
+                    filter,
+                    update,
+                } => session
+                    .update_document(&database, &collection, filter, update)
+                    .await
+                    .map(|document| document.map(Saved::Document)),
+                SavePlan::Row { sql } => session.update_row(&sql).await.map(|row| row.map(Saved::Row)),
+            }
+        });
+        self.save_task = Some(cx.spawn_in(window, async move |this, cx| {
+            let result = handle.await;
+            this.update_in(cx, |this, window, cx| this.finish_save(index, result, window, cx))
+                .ok();
+        }));
+    }
+
+    fn finish_save(
+        &mut self,
+        index: usize,
+        result: Result<Result<Option<Saved>, DbError>, JoinError>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.save_task = None;
+        let noun = self.noun();
+        let failure = match result {
+            Ok(Ok(Some(saved))) => {
+                self.apply_saved(index, saved, window, cx);
+                return;
+            }
+            Ok(Ok(None)) => {
+                let missing = if self.edit.read(cx).is_document_target() {
+                    "The collection has no document with the original values."
+                } else {
+                    "The table has no row with this primary key."
+                };
+                format!("{missing} A different client changed or deleted the {noun}. Cancel, then run the query again.")
+            }
+            Ok(Err(error)) => {
+                let conn_id = self.conn_id.clone();
+                self.app
+                    .update(cx, |app, cx| app.report_error(&conn_id, &error, cx));
+                error.message
+            }
+            Err(_) => "The save operation stopped.".to_string(),
+        };
+        self.edit.update(cx, |edit, cx| edit.fail(failure, cx));
+    }
+
+    fn apply_saved(&mut self, index: usize, saved: Saved, window: &mut Window, cx: &mut Context<Self>) {
+        match saved {
+            Saved::Document(document) => {
+                self.table.update(cx, |table, cx| {
+                    if table.delegate_mut().replace_document(index, &document) {
+                        table.refresh(cx);
+                    }
+                    cx.notify();
+                });
+                self.tree
+                    .update(cx, |tree, cx| tree.replace_document(index, document, cx));
+                self.json_stale = true;
+                self.sync_json(window, cx);
+            }
+            Saved::Row(cells) => self.table.update(cx, |table, cx| {
+                table.delegate_mut().replace_cells(index, cells);
+                cx.notify();
+            }),
+        }
+        self.edit.update(cx, |edit, cx| edit.close(cx));
+        let table = self.table.read(cx);
+        let detail = table
+            .selected_row()
+            .filter(|row_ix| self.detail_visible && table.delegate().source(*row_ix) == Some(index))
+            .and_then(|row_ix| table.delegate().row_json(row_ix));
+        if let Some(json) = detail {
+            self.detail
+                .update(cx, |detail, cx| detail.set_value(json, window, cx));
+        }
+        let noun = self.noun();
+        self.notice(format!("Saved the {noun}."), false, cx);
+        self.focus_results(window, cx);
+    }
+
+    fn cancel_edit(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.edit.update(cx, |edit, cx| edit.close(cx));
+        self.focus_results(window, cx);
+    }
+
+    fn on_edit_event(
+        &mut self,
+        _: &Entity<EditState>,
+        event: &EditEvent,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        match event {
+            EditEvent::StartRequested(index) => self.start_edit(*index, window, cx),
+            EditEvent::InputClosed => self.focus_results(window, cx),
+        }
     }
 
     fn selection(&self, cx: &App) -> (usize, Option<String>) {
@@ -1354,7 +1673,80 @@ impl QueryTab {
             .into_any_element()
     }
 
+    fn render_edit_bar(&self, cx: &mut Context<Self>) -> Option<AnyElement> {
+        let state = self.edit.read(cx);
+        if !state.is_open() {
+            return None;
+        }
+        let theme = cx.theme();
+        let changes = match state.change_count() {
+            0 => "No changes. Click a value to change it.".to_string(),
+            1 => "1 change".to_string(),
+            count => format!("{count} changes"),
+        };
+        let saving = state.is_saving();
+        Some(
+            h_flex()
+                .min_h_8()
+                .px_2()
+                .py_1()
+                .gap_2()
+                .flex_shrink_0()
+                .border_b_1()
+                .border_color(theme.border)
+                .bg(theme.info.opacity(0.14))
+                .text_xs()
+                .child(Lucide::Pencil)
+                .child(
+                    div()
+                        .flex_shrink_0()
+                        .child(format!("Edit mode: {} {}", self.noun(), state.label())),
+                )
+                .child(div().flex_shrink_0().text_color(theme.muted_foreground).child(changes))
+                .child(
+                    div()
+                        .flex_1()
+                        .min_w_0()
+                        .max_h(px(EDIT_ERROR_MAX_HEIGHT))
+                        .overflow_hidden()
+                        .text_color(theme.danger)
+                        .children(state.error()),
+                )
+                .child(
+                    Button::new("cancel-edit")
+                        .ghost()
+                        .xsmall()
+                        .label("Cancel")
+                        .tooltip("Discard the changes")
+                        .disabled(saving)
+                        .on_click(cx.listener(|this, _, window, cx| this.cancel_edit(window, cx))),
+                )
+                .child(
+                    Button::new("save-edit")
+                        .primary()
+                        .xsmall()
+                        .label("Save")
+                        .loading(saving)
+                        .tooltip(format!("Save the changes{}", self.hint("save_record", cx)))
+                        .on_click(cx.listener(|this, _, window, cx| this.save_edit(window, cx))),
+                )
+                .into_any_element(),
+        )
+    }
+
     fn render_results(&self, cx: &mut Context<Self>) -> AnyElement {
+        let view = self.render_result_view(cx);
+        match self.render_edit_bar(cx) {
+            Some(bar) => v_flex()
+                .size_full()
+                .child(bar)
+                .child(div().flex_1().min_h_0().child(view))
+                .into_any_element(),
+            None => view,
+        }
+    }
+
+    fn render_result_view(&self, cx: &mut Context<Self>) -> AnyElement {
         let has_table = !self.table.read(cx).delegate().is_empty();
         match &self.run {
             Run::Failed(message) => return self.render_message(message.clone(), true, cx),
@@ -1624,6 +2016,7 @@ impl QueryTab {
         let has_result = !self.table.read(cx).delegate().is_empty();
         let (selected, _) = self.selection(cx);
         let copy_hint = self.hint("copy_rows", cx);
+        let edit_tooltip = format!("Edit the selected {}{}", self.noun(), self.hint("edit_record", cx));
         h_flex()
             .h_7()
             .px_2()
@@ -1650,6 +2043,16 @@ impl QueryTab {
                         })
                         .on_click(cx.listener(|this, _, _, cx| this.copy_rows(cx))),
                 )
+                .when(selected == 1, |this| {
+                    this.child(
+                        Button::new("edit-selection")
+                            .ghost()
+                            .xsmall()
+                            .icon(Lucide::Pencil)
+                            .tooltip(edit_tooltip)
+                            .on_click(cx.listener(|this, _, window, cx| this.edit_selected(window, cx))),
+                    )
+                })
             })
             .when(has_result && self.is_mongo(), |this| {
                 this.child(self.render_view_buttons(cx))
@@ -1735,6 +2138,10 @@ impl Render for QueryTab {
             .on_action(cx.listener(|this, _: &ExtendSelectionDown, window, cx| {
                 this.extend_selection(true, window, cx)
             }))
+            .on_action(cx.listener(|this, _: &EditRecord, window, cx| {
+                this.edit_selected(window, cx)
+            }))
+            .on_action(cx.listener(|this, _: &SaveRecord, window, cx| this.save_edit(window, cx)))
             .size_full()
             .children(self.render_banner(&status, cx))
             .child(div().flex_1().min_h_0().child(body))
