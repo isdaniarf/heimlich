@@ -18,6 +18,77 @@ pub fn parse_value(text: &str) -> Result<Bson, String> {
     Bson::try_from(value).map_err(|error| format!("The query is not valid: {error}"))
 }
 
+const PIPELINE_HELP: &str =
+    "The pipeline must be a list of stages, for example [ { $match: { status: \"PAID\" } } ].";
+
+pub fn parse_pipeline(text: &str) -> Result<Vec<Document>, String> {
+    if text.trim().is_empty() {
+        return Ok(Vec::new());
+    }
+    let stages = match parse_value(text)? {
+        Bson::Array(stages) => stages,
+        Bson::Document(stage) => return Ok(vec![stage]),
+        _ => return Err(PIPELINE_HELP.into()),
+    };
+    stages
+        .into_iter()
+        .map(|stage| match stage {
+            Bson::Document(stage) => Ok(stage),
+            _ => Err(PIPELINE_HELP.to_string()),
+        })
+        .collect()
+}
+
+fn is_plain_key(key: &str) -> bool {
+    let mut chars = key.chars();
+    chars.next().is_some_and(is_identifier_start) && chars.all(is_identifier_part)
+}
+
+pub fn shell_text(value: &Bson) -> String {
+    let quoted = |text: &str| serde_json::to_string(text).unwrap_or_default();
+    match value {
+        Bson::Document(fields) if fields.is_empty() => "{}".into(),
+        Bson::Document(fields) => {
+            let parts: Vec<String> = fields
+                .iter()
+                .map(|(key, value)| {
+                    let key = if is_plain_key(key) { key.clone() } else { quoted(key) };
+                    format!("{key}: {}", shell_text(value))
+                })
+                .collect();
+            format!("{{ {} }}", parts.join(", "))
+        }
+        Bson::Array(items) => {
+            let parts: Vec<String> = items.iter().map(shell_text).collect();
+            format!("[{}]", parts.join(", "))
+        }
+        Bson::String(text) => quoted(text),
+        Bson::Int32(number) => number.to_string(),
+        Bson::Int64(number) => format!("NumberLong(\"{number}\")"),
+        Bson::Double(number) if number.is_finite() => {
+            let text = number.to_string();
+            if text.contains(['.', 'e', 'E']) {
+                text
+            } else {
+                format!("{text}.0")
+            }
+        }
+        Bson::Decimal128(number) => format!("NumberDecimal(\"{number}\")"),
+        Bson::Boolean(flag) => flag.to_string(),
+        Bson::Null => "null".into(),
+        Bson::ObjectId(id) => format!("ObjectId(\"{}\")", id.to_hex()),
+        Bson::DateTime(date) => match date.try_to_rfc3339_string() {
+            Ok(text) => format!("ISODate(\"{text}\")"),
+            Err(_) => canonical_json(value),
+        },
+        other => canonical_json(other),
+    }
+}
+
+fn canonical_json(value: &Bson) -> String {
+    serde_json::to_string(&value.clone().into_canonical_extjson()).unwrap_or_default()
+}
+
 pub fn regex_end(chars: &[char], start: usize) -> Option<usize> {
     let mut index = start + 1;
     let mut in_class = false;
@@ -296,6 +367,51 @@ mod tests {
     fn accepts_extended_json() {
         let document = parse_document(r#"{ "_id": { "$oid": "65f0c0a1b2c3d4e5f6a7b8c9" } }"#).unwrap();
         assert!(matches!(document.get("_id"), Some(Bson::ObjectId(_))));
+    }
+
+    #[test]
+    fn parses_a_pipeline() {
+        assert_eq!(parse_pipeline("  ").unwrap(), Vec::<Document>::new());
+        assert_eq!(
+            parse_pipeline("[\n  { $match: { status: 'PAID' } },\n  { $sort: { total: -1 } },\n]").unwrap(),
+            vec![doc! { "$match": { "status": "PAID" } }, doc! { "$sort": { "total": -1 } }]
+        );
+        assert_eq!(parse_pipeline("{ $count: 'n' }").unwrap(), vec![doc! { "$count": "n" }]);
+        assert!(parse_pipeline("[1, 2]").unwrap_err().contains("list of stages"));
+        assert!(parse_pipeline("5").unwrap_err().contains("list of stages"));
+        assert!(parse_pipeline("[ { $match: ").is_err());
+    }
+
+    #[test]
+    fn writes_a_value_in_shell_syntax_and_reads_it_again() {
+        let id = ObjectId::parse_str("65f0c0a1b2c3d4e5f6a7b8c9").unwrap();
+        let date = mongodb::bson::DateTime::from_millis(1_709_288_430_000);
+        let value = Bson::Document(doc! {
+            "_id": id,
+            "status": "PA\"ID",
+            "my key": 1,
+            "big": 9_007_199_254_740_993_i64,
+            "small": 5_i64,
+            "ratio": 2.0,
+            "price": 1.25,
+            "on": true,
+            "none": Bson::Null,
+            "at": date,
+            "tags": ["a", { "$b": [] }],
+            "empty": {},
+            "pattern": Bson::RegularExpression(mongodb::bson::Regex {
+                pattern: "^a".into(),
+                options: "i".into(),
+            }),
+            "exact": "1.50".parse::<mongodb::bson::Decimal128>().unwrap(),
+        });
+        let text = shell_text(&value);
+        assert!(text.starts_with(
+            r#"{ _id: ObjectId("65f0c0a1b2c3d4e5f6a7b8c9"), status: "PA\"ID", "my key": 1, big: NumberLong("9007199254740993"), small: NumberLong("5"), ratio: 2.0, price: 1.25, on: true, none: null, at: ISODate("2024-03-01T10:20:30Z"), tags: ["a", { $b: [] }], empty: {}, "#
+        ));
+        assert_eq!(parse_value(&text).unwrap(), value);
+        assert_eq!(shell_text(&Bson::Double(1e21)), "1000000000000000000000.0");
+        assert_eq!(parse_value("1000000000000000000000.0").unwrap(), Bson::Double(1e21));
     }
 
     #[test]

@@ -17,6 +17,7 @@ Heimlich is a minimalist macOS database client for MongoDB and PostgreSQL. It us
 - Expand a connection to see its databases, schemas, collections, tables, and views.
 - Click a connection to connect and to open a query tab.
 - Run SQL statements on PostgreSQL. Run filter, sort, and limit queries on MongoDB.
+- Run a MongoDB aggregation pipeline on a collection and see the result in pages.
 - Write MongoDB shell statements as free text. Read, insert, update, and delete documents. The editor suggests names while you type.
 - See MongoDB documents as a table, as document trees, or as JSON.
 - Select many rows or documents and copy them as a JSON list.
@@ -170,7 +171,7 @@ You can select text in the table and in the document trees.
 
 ### MongoDB
 
-A MongoDB tab has two query modes: the fields mode and the free text mode. Press `Option+Cmd+M` or click the mode button to change the mode. The settings page sets the mode of a new tab.
+A MongoDB tab has three query modes: the fields mode, the pipeline mode, and the free text mode. The tab has one button for each mode. Press `Option+Cmd+M` to go to the next mode. The settings page sets the mode of a new tab.
 
 Click a collection in the tree to open it.
 
@@ -180,6 +181,33 @@ Click a collection in the tree to open it.
 - The Filter field and the Sort field accept MongoDB shell syntax, for example `{ status: "PAID", total: { $gte: 100 } }`.
 - These helpers work: `ObjectId`, `ISODate`, `Date`, `NumberLong`, `NumberInt`, `NumberDecimal`, and `UUID`.
 - The default limit is 50 documents. The arrows in the status bar go to the next page and the previous page.
+
+#### Pipeline mode
+
+The tab has a `database.collection` field, a Limit field, and an editor. Type the stages of an aggregation pipeline as a list and press `Cmd+Enter`.
+
+```js
+[
+  { $match: { status: "PAID" } },
+  { $group: { _id: "$customer.city", total: { $sum: "$total" }, orders: { $sum: 1 } } },
+  { $sort: { total: -1 } }
+]
+```
+
+- The editor accepts MongoDB shell syntax and the same helpers as the fields mode.
+- The editor suggests stages, operators, and the field names of the collection.
+- An empty editor returns all documents of the collection.
+- The Limit field sets the page size. The arrows in the status bar go to the next page and the previous page.
+- Heimlich adds a `$skip` stage and a `$limit` stage to the end of the pipeline for each page.
+- A pipeline that ends with `$out` or `$merge` runs as it is. It writes to a collection and shows no documents.
+- Press `Cmd+.` to stop the pipeline.
+
+Heimlich moves the query when you change the mode:
+
+- From the fields mode, the filter and the sort become a `$match` stage and a `$sort` stage.
+- From the pipeline mode, the free text mode gets a `db.<collection>.aggregate(...)` statement.
+- From the free text mode, one `aggregate` statement becomes the pipeline.
+- Heimlich does not replace text that you typed in the target mode.
 
 #### Free text mode
 
@@ -265,7 +293,7 @@ Press `Cmd+,` to open the settings tab.
 | Setting | Effect |
 | --- | --- |
 | Theme | Use the macOS appearance, the light theme, or the dark theme. |
-| Query mode | A new MongoDB tab starts in the fields mode or in the free text mode. |
+| Query mode | A new MongoDB tab starts in the fields mode, the pipeline mode, or the free text mode. |
 | Result view | A new MongoDB tab shows a table, document trees, or JSON. |
 | Documents for each page | Heimlich uses this limit when a query gives no limit. The maximum is 1,000. |
 
@@ -358,7 +386,7 @@ cargo test
 
 Use servers that contain no important data:
 
-- The MongoDB tests write to the databases `heimlich_test_driver` and `heimlich_test_shell`.
+- The MongoDB tests write to the databases `heimlich_test_driver`, `heimlich_test_pipeline`, and `heimlich_test_shell`.
 - The PostgreSQL tests create and drop the schema `heimlich_test`.
 - One PostgreSQL test terminates its own server connections.
 
@@ -417,7 +445,7 @@ The script builds the bundle and writes `dist.noindex/Heimlich-<version>-<arch>.
 
 - Heimlich has no grid editor. Use SQL statements or the MongoDB free text mode to change data.
 - The free text mode accepts the methods in the table above. It does not run JavaScript, so variables, loops, and functions do not work.
-- A `find` or an `aggregate` statement shows a maximum of 1,000 documents.
+- A `find` or an `aggregate` statement shows a maximum of 1,000 documents. The pipeline mode shows a maximum of 1,000 documents for each page.
 - The SQL editor has no suggestions.
 - The SQL editor runs all statements when no text is selected. Only the MongoDB free text mode runs the statement at the cursor.
 - A table cell shows the first 240 characters of a long value, and a tree row shows the first 200 characters. The Copy Value command of a tree row copies the full value.

@@ -2,7 +2,7 @@ use std::collections::VecDeque;
 
 use mongodb::bson::{Bson, Document};
 
-use super::shell_json::{parse_value, regex_end, starts_regex};
+use super::shell_json::{parse_value, regex_end, shell_text, starts_regex};
 
 #[derive(Clone, Debug, PartialEq)]
 pub enum Statement {
@@ -738,8 +738,59 @@ pub fn parse_script(text: &str) -> Result<Vec<Statement>, String> {
         .collect()
 }
 
-fn shell_text(document: &Document) -> String {
-    serde_json::to_string(&Bson::Document(document.clone()).into_relaxed_extjson()).unwrap_or_else(|_| "{}".into())
+fn collection_reference(collection: &str) -> String {
+    let simple = collection
+        .chars()
+        .all(|c| c.is_ascii_alphanumeric() || c == '_')
+        && collection.chars().next().is_some_and(|c| !c.is_ascii_digit());
+    if simple {
+        format!("db.{collection}")
+    } else {
+        format!("db.getCollection({})", serde_json::to_string(collection).unwrap_or_default())
+    }
+}
+
+pub fn pipeline_text(stages: &[String]) -> String {
+    if stages.is_empty() {
+        return String::new();
+    }
+    format!("[\n  {}\n]", stages.join(",\n  "))
+}
+
+pub fn fields_pipeline(filter: &str, sort: &str) -> String {
+    let stage = |name: &str, text: &str| {
+        let text = text.trim();
+        (!text.is_empty()).then(|| format!("{{ {name}: {text} }}"))
+    };
+    let stages: Vec<String> = [stage("$match", filter), stage("$sort", sort)]
+        .into_iter()
+        .flatten()
+        .collect();
+    pipeline_text(&stages)
+}
+
+pub fn aggregate_statement(collection: &str, pipeline: &str) -> String {
+    let pipeline = pipeline.trim();
+    format!(
+        "{}.aggregate({})",
+        collection_reference(collection),
+        if pipeline.is_empty() { "[]" } else { pipeline }
+    )
+}
+
+pub fn aggregate_pipeline(statement: &Statement) -> Option<String> {
+    let Statement::Command(ShellCommand {
+        op: Op::Aggregate { pipeline },
+        ..
+    }) = statement
+    else {
+        return None;
+    };
+    let stages: Vec<String> = pipeline
+        .iter()
+        .map(|stage| shell_text(&Bson::Document(stage.clone())))
+        .collect();
+    Some(pipeline_text(&stages))
 }
 
 pub fn find_statement(
@@ -748,15 +799,7 @@ pub fn find_statement(
     sort: &str,
     limit: &str,
 ) -> String {
-    let simple = collection
-        .chars()
-        .all(|c| c.is_ascii_alphanumeric() || c == '_')
-        && collection.chars().next().is_some_and(|c| !c.is_ascii_digit());
-    let mut text = if simple {
-        format!("db.{collection}")
-    } else {
-        format!("db.getCollection({})", serde_json::to_string(collection).unwrap_or_default())
-    };
+    let mut text = collection_reference(collection);
     let filter = filter.trim();
     text.push_str(&format!(".find({})", if filter.is_empty() { "{}" } else { filter }));
     if !sort.trim().is_empty() {
@@ -782,7 +825,7 @@ pub fn find_fields(statement: &Statement) -> Option<(String, String, String)> {
         if document.is_empty() {
             String::new()
         } else {
-            shell_text(document)
+            shell_text(&Bson::Document(document.clone()))
         }
     };
     Some((
@@ -974,9 +1017,34 @@ mod tests {
         assert_eq!(statement.target(), Some((None, "orders")));
         assert_eq!(
             find_fields(&statement),
-            Some(("{\"status\":\"PAID\"}".into(), "{\"total\":-1}".into(), "50".into()))
+            Some(("{ status: \"PAID\" }".into(), "{ total: -1 }".into(), "50".into()))
         );
         assert_eq!(find_fields(&parse_statement("db.orders.find().skip(5)").unwrap()), None);
         assert_eq!(find_fields(&parse_statement("db.orders.drop()").unwrap()), None);
+    }
+
+    #[test]
+    fn converts_between_the_pipeline_and_the_text() {
+        assert_eq!(fields_pipeline(" ", ""), "");
+        assert_eq!(
+            fields_pipeline("{ status: \"PAID\" }", " { total: -1 } "),
+            "[\n  { $match: { status: \"PAID\" } },\n  { $sort: { total: -1 } }\n]"
+        );
+        assert_eq!(fields_pipeline("", "{ total: -1 }"), "[\n  { $sort: { total: -1 } }\n]");
+        assert_eq!(aggregate_statement("orders", ""), "db.orders.aggregate([])");
+        assert_eq!(
+            aggregate_statement("my-orders", " [ { $count: \"n\" } ] "),
+            "db.getCollection(\"my-orders\").aggregate([ { $count: \"n\" } ])"
+        );
+        let statement = parse_statement(
+            "db.orders.aggregate([{ $match: { status: 'PAID' } }, { $group: { _id: '$city', total: { $sum: '$total' } } }])",
+        )
+        .unwrap();
+        assert_eq!(
+            aggregate_pipeline(&statement).unwrap(),
+            "[\n  { $match: { status: \"PAID\" } },\n  { $group: { _id: \"$city\", total: { $sum: \"$total\" } } }\n]"
+        );
+        assert_eq!(aggregate_pipeline(&parse_statement("db.orders.aggregate()").unwrap()).unwrap(), "");
+        assert_eq!(aggregate_pipeline(&parse_statement("db.orders.find()").unwrap()), None);
     }
 }

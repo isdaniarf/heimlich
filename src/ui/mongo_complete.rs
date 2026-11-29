@@ -697,11 +697,23 @@ pub fn highlight_match(query: &str, item: &CompletionItem) -> Vec<Range<usize>> 
 
 type FieldLoad = Shared<Task<Arc<Vec<String>>>>;
 
+enum Source {
+    Shell { database: Entity<InputState> },
+    Pipeline { namespace: Entity<InputState> },
+}
+
 pub struct MongoCompletion {
     app: Entity<AppState>,
     conn_id: String,
-    database: Entity<InputState>,
+    source: Source,
     pending: Rc<RefCell<HashMap<String, FieldLoad>>>,
+}
+
+pub fn pipeline_context(collection: &str, typed: &str) -> String {
+    format!(
+        "db.getCollection({}).aggregate({typed}",
+        serde_json::to_string(collection).unwrap_or_default()
+    )
 }
 
 impl MongoCompletion {
@@ -709,8 +721,28 @@ impl MongoCompletion {
         Self {
             app,
             conn_id,
-            database,
+            source: Source::Shell { database },
             pending: Rc::default(),
+        }
+    }
+
+    pub fn for_pipeline(app: Entity<AppState>, conn_id: String, namespace: Entity<InputState>) -> Self {
+        Self {
+            app,
+            conn_id,
+            source: Source::Pipeline { namespace },
+            pending: Rc::default(),
+        }
+    }
+
+    fn context(&self, typed: String, cx: &App) -> (String, String) {
+        match &self.source {
+            Source::Shell { database } => (typed, database.read(cx).value().trim().to_string()),
+            Source::Pipeline { namespace } => {
+                let namespace = namespace.read(cx).value();
+                let (database, collection) = namespace.trim().split_once('.').unwrap_or_default();
+                (pipeline_context(collection, &typed), database.to_string())
+            }
         }
     }
 
@@ -797,14 +829,11 @@ impl CompletionProvider for MongoCompletion {
         _: &mut Window,
         cx: &mut App,
     ) -> Task<Result<CompletionResponse>> {
-        let before = text.slice(0..offset).to_string();
+        let (before, default_database) = self.context(text.slice(0..offset).to_string(), cx);
         let analysis = analyze(&before);
         let invoked = trigger.trigger_kind == CompletionTriggerKind::INVOKED;
         let prefix = analysis.prefix.clone();
-        let current_database = analysis
-            .used_database
-            .clone()
-            .unwrap_or_else(|| self.database.read(cx).value().trim().to_string());
+        let current_database = analysis.used_database.clone().unwrap_or(default_database);
         let database_of = |database: &Option<String>| database.clone().unwrap_or(current_database.clone());
         let needs_prefix = |candidates: Vec<Candidate>| {
             if prefix.is_empty() && !invoked {
@@ -879,8 +908,8 @@ impl CompletionProvider for MongoCompletion {
             _ => candidates,
         };
 
-        let Some((database, collection, quoted, reference)) =
-            field_request.filter(|(database, _, _, _)| !database.is_empty())
+        let Some((database, collection, quoted, reference)) = field_request
+            .filter(|(database, collection, _, _)| !database.is_empty() && !collection.is_empty())
         else {
             return Task::ready(Ok(response(candidates, &prefix, text, offset)));
         };
@@ -991,6 +1020,22 @@ mod tests {
         assert_eq!(suggest("db.orders.updateOne({ "), keys("orders", Operators::Query));
         assert_eq!(suggest("db.orders.aggregate([{ "), keys("orders", Operators::Stage));
         assert_eq!(suggest("db.orders.aggregate([{ $match: { a: 1 } }, { $"), keys("orders", Operators::Stage));
+        let in_pipeline = |typed: &str| analyze(&pipeline_context("my-orders", typed));
+        assert_eq!(in_pipeline("[\n  { $ma").suggest, keys("my-orders", Operators::Stage));
+        assert_eq!(in_pipeline("[\n  { $ma").prefix, "$ma");
+        assert_eq!(in_pipeline("{ ").suggest, keys("my-orders", Operators::Stage));
+        assert_eq!(
+            in_pipeline("[\n  { $match: { status: 1 } },\n  { $group: { ").suggest,
+            keys("my-orders", Operators::Expression)
+        );
+        assert_eq!(
+            in_pipeline("[ { $group: { _id: \"$cus").suggest,
+            Suggest::FieldText {
+                database: None,
+                collection: Some("my-orders".into()),
+                reference: true,
+            }
+        );
         assert_eq!(suggest("db.orders.aggregate([{ $group: { _id: \"$status\", n: { "), keys("orders", Operators::Expression));
     }
 

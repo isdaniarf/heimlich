@@ -11,7 +11,7 @@ use tokio::runtime::Runtime;
 
 use crate::model::DbKind;
 
-pub use mongo::FindRequest;
+pub use mongo::{AggregateRequest, FindRequest};
 
 pub const CONNECT_TIMEOUT: Duration = Duration::from_secs(12);
 pub const PING_TIMEOUT: Duration = Duration::from_secs(4);
@@ -168,6 +168,10 @@ impl Session {
             Session::Mongo(session) => session.find(request).await,
             Session::Postgres(_) => Err(DbError::new("This connection does not accept a document query.")),
         }
+    }
+
+    pub async fn aggregate(&self, request: AggregateRequest) -> Result<QueryOutput, DbError> {
+        self.as_mongo()?.aggregate(request).await
     }
 
     pub fn as_mongo(&self) -> Result<&mongo::MongoSession, DbError> {

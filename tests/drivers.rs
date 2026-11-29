@@ -4,7 +4,8 @@ use std::time::Duration;
 use heimlich::db::mongo::Page;
 use heimlich::db::mongo_shell::parse_script;
 use heimlich::db::postgres::browse_sql;
-use heimlich::db::{FindRequest, ObjectKind, Session, runtime, shell_json::parse_document};
+use heimlich::db::shell_json::{parse_document, parse_pipeline};
+use heimlich::db::{AggregateRequest, FindRequest, ObjectKind, Session, runtime};
 use heimlich::model::{DbKind, strip_password, with_password};
 use mongodb::bson::{Document, doc};
 use tokio::task::JoinHandle;
@@ -116,6 +117,71 @@ fn mongo_session_lists_and_finds_documents() {
         assert!(error.message.contains("$badOperator"), "{error}");
 
         session.cancel().await;
+        client.database(database).drop().await.unwrap();
+    });
+}
+
+#[test]
+fn mongo_session_runs_a_pipeline_in_pages() {
+    let Some(uri) = mongo_uri() else { return };
+    runtime().block_on(async {
+        let database = "heimlich_test_pipeline";
+        let client = mongodb::Client::with_uri_str(&uri).await.unwrap();
+        client.database(database).drop().await.unwrap();
+        let documents: Vec<Document> = (1..=30)
+            .map(|n| doc! {"_id": n, "city": format!("city-{:02}", n % 12), "total": n * 10})
+            .collect();
+        client
+            .database(database)
+            .collection::<Document>("orders")
+            .insert_many(documents)
+            .await
+            .unwrap();
+        let session = Session::connect(DbKind::Mongodb, &uri).await.unwrap();
+        let aggregate = |pipeline: &str, skip: u64, limit: i64| AggregateRequest {
+            database: database.to_string(),
+            collection: "orders".to_string(),
+            pipeline: parse_pipeline(pipeline).unwrap(),
+            skip,
+            limit,
+        };
+        let groups = "[ { $group: { _id: '$city', total: { $sum: '$total' }, orders: { $sum: 1 } } }, { $sort: { _id: 1 } } ]";
+
+        let output = session.aggregate(aggregate(groups, 0, 5)).await.unwrap();
+        assert_eq!(output.columns, ["_id", "total", "orders"]);
+        let ids: Vec<&str> = output.rows.iter().map(|row| row[0].as_deref().unwrap()).collect();
+        assert_eq!(ids, ["city-00", "city-01", "city-02", "city-03", "city-04"]);
+        assert_eq!(output.rows[0][1].as_deref(), Some("360"));
+        assert_eq!(output.summary, "Documents 1 to 5");
+
+        let output = session.aggregate(aggregate(groups, 10, 5)).await.unwrap();
+        let ids: Vec<&str> = output.rows.iter().map(|row| row[0].as_deref().unwrap()).collect();
+        assert_eq!(ids, ["city-10", "city-11"]);
+        assert_eq!(output.summary, "Documents 11 to 12");
+        assert_eq!(output.offset, 10);
+
+        let output = session.aggregate(aggregate("", 0, 50)).await.unwrap();
+        assert_eq!(output.rows.len(), 30);
+
+        let copy = "[ { $match: { total: { $gte: 250 } } }, { $out: 'large_orders' } ]";
+        let output = session.aggregate(aggregate(copy, 0, 5)).await.unwrap();
+        assert!(output.rows.is_empty());
+        assert_eq!(output.summary, "The pipeline wrote its result to a collection.");
+        let copied = client
+            .database(database)
+            .collection::<Document>("large_orders")
+            .count_documents(doc! {})
+            .await
+            .unwrap();
+        assert_eq!(copied, 6);
+
+        let error = session
+            .aggregate(aggregate("[ { $badStage: 1 } ]", 0, 5))
+            .await
+            .unwrap_err();
+        assert!(!error.connection_lost, "{error}");
+        assert!(error.message.contains("$badStage"), "{error}");
+
         client.database(database).drop().await.unwrap();
     });
 }

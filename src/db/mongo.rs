@@ -46,6 +46,32 @@ pub struct FindRequest {
     pub limit: i64,
 }
 
+#[derive(Clone, Debug, PartialEq)]
+pub struct AggregateRequest {
+    pub database: String,
+    pub collection: String,
+    pub pipeline: Vec<Document>,
+    pub skip: u64,
+    pub limit: i64,
+}
+
+pub fn writes_collection(pipeline: &[Document]) -> bool {
+    pipeline
+        .last()
+        .is_some_and(|stage| stage.contains_key("$out") || stage.contains_key("$merge"))
+}
+
+pub fn paged_pipeline(mut pipeline: Vec<Document>, skip: u64, limit: i64) -> Vec<Document> {
+    if writes_collection(&pipeline) {
+        return pipeline;
+    }
+    if skip > 0 {
+        pipeline.push(doc! { "$skip": skip as i64 });
+    }
+    pipeline.push(doc! { "$limit": limit.clamp(1, MAX_FIND_LIMIT) });
+    pipeline
+}
+
 pub struct MongoSession {
     client: Client,
     default_database: Option<String>,
@@ -126,6 +152,22 @@ impl MongoSession {
         let cursor = find.await.map_err(to_error)?;
         let documents: Vec<Document> = cursor.try_collect().await.map_err(to_error)?;
         Ok(documents_to_output(documents, request.skip))
+    }
+
+    pub async fn aggregate(&self, request: AggregateRequest) -> Result<QueryOutput, DbError> {
+        let writes = writes_collection(&request.pipeline);
+        let pipeline = paged_pipeline(request.pipeline, request.skip, request.limit);
+        let collection = self
+            .client
+            .database(&request.database)
+            .collection::<Document>(&request.collection);
+        let cursor = collection.aggregate(pipeline).await.map_err(to_error)?;
+        let documents: Vec<Document> = cursor.try_collect().await.map_err(to_error)?;
+        let mut output = documents_to_output(documents, request.skip);
+        if writes {
+            output.summary = "The pipeline wrote its result to a collection.".to_string();
+        }
+        Ok(output)
     }
 
     pub async fn run_statement(
@@ -888,6 +930,29 @@ mod tests {
             server_selection_summary("Server selection timeout: No available servers. Topology: { Type: Unknown }"),
             "Server selection timeout: No available servers."
         );
+    }
+
+    #[test]
+    fn adds_the_page_stages_to_a_pipeline() {
+        let stages = vec![doc! { "$match": { "status": "PAID" } }];
+        assert_eq!(
+            paged_pipeline(stages.clone(), 0, 50),
+            vec![doc! { "$match": { "status": "PAID" } }, doc! { "$limit": 50_i64 }]
+        );
+        assert_eq!(
+            paged_pipeline(stages.clone(), 100, 5_000),
+            vec![
+                doc! { "$match": { "status": "PAID" } },
+                doc! { "$skip": 100_i64 },
+                doc! { "$limit": MAX_FIND_LIMIT },
+            ]
+        );
+        assert_eq!(paged_pipeline(Vec::new(), 0, 10), vec![doc! { "$limit": 10_i64 }]);
+        let writer = vec![doc! { "$match": {} }, doc! { "$out": "copy" }];
+        assert!(writes_collection(&writer));
+        assert!(writes_collection(&[doc! { "$merge": { "into": "copy" } }]));
+        assert!(!writes_collection(&stages));
+        assert_eq!(paged_pipeline(writer.clone(), 50, 10), writer);
     }
 
     #[test]

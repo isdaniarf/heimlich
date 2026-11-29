@@ -44,15 +44,21 @@ impl ThemeChoice {
 pub enum MongoQueryMode {
     #[default]
     Fields,
+    Pipeline,
     Shell,
 }
 
 impl MongoQueryMode {
-    pub const ALL: [MongoQueryMode; 2] = [MongoQueryMode::Fields, MongoQueryMode::Shell];
+    pub const ALL: [MongoQueryMode; 3] = [
+        MongoQueryMode::Fields,
+        MongoQueryMode::Pipeline,
+        MongoQueryMode::Shell,
+    ];
 
     pub fn key(self) -> &'static str {
         match self {
             MongoQueryMode::Fields => "fields",
+            MongoQueryMode::Pipeline => "pipeline",
             MongoQueryMode::Shell => "shell",
         }
     }
@@ -60,7 +66,16 @@ impl MongoQueryMode {
     pub fn label(self) -> &'static str {
         match self {
             MongoQueryMode::Fields => "Fields (collection, filter, sort, limit)",
+            MongoQueryMode::Pipeline => "Pipeline (collection, aggregation stages, limit)",
             MongoQueryMode::Shell => "Free text (shell syntax)",
+        }
+    }
+
+    pub fn next(self) -> Self {
+        match self {
+            MongoQueryMode::Fields => MongoQueryMode::Pipeline,
+            MongoQueryMode::Pipeline => MongoQueryMode::Shell,
+            MongoQueryMode::Shell => MongoQueryMode::Fields,
         }
     }
 
@@ -164,6 +179,19 @@ mod tests {
         assert_eq!(ResultView::Table.next(), ResultView::Tree);
         assert_eq!(ResultView::Tree.next(), ResultView::Json);
         assert_eq!(ResultView::Json.next(), ResultView::Table);
+    }
+
+    #[test]
+    fn reads_each_query_mode_and_changes_to_the_next_mode() {
+        for mode in MongoQueryMode::ALL {
+            let text = format!(r#"{{ "mongo_query_mode": "{}" }}"#, mode.key());
+            let prefs: Preferences = serde_json::from_str(&text).unwrap();
+            assert_eq!(prefs.mongo_query_mode, mode);
+            assert_eq!(MongoQueryMode::from_key(mode.key()), Some(mode));
+        }
+        assert_eq!(MongoQueryMode::Fields.next(), MongoQueryMode::Pipeline);
+        assert_eq!(MongoQueryMode::Pipeline.next(), MongoQueryMode::Shell);
+        assert_eq!(MongoQueryMode::Shell.next(), MongoQueryMode::Fields);
     }
 
     #[test]
