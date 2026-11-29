@@ -40,7 +40,7 @@ brew install --cask heimlich
 - The app needs an Apple silicon Mac and macOS 13 or later.
 - Homebrew can ask you to trust the tap. Run `brew trust isdaniarf/tap` if it does.
 - The app has an ad hoc signature and no notarization. The cask removes the macOS quarantine flag, so Gatekeeper does not block the app.
-- Run `brew upgrade --cask heimlich` to update the app. macOS can ask for Keychain permission again after an update.
+- Run `brew upgrade --cask heimlich` to update the app. macOS asks for Keychain permission again after an update. See [Keychain permission](#keychain-permission).
 - Run `brew uninstall --zap --cask heimlich` to remove the app and its data folder. The passwords stay in the macOS Keychain.
 
 ## Requirements
@@ -66,7 +66,7 @@ Build the app bundle and open it:
 open dist.noindex/Heimlich.app
 ```
 
-The script gives the bundle an ad hoc signature. macOS can ask for Keychain permission again after each new build. The folder name ends in `.noindex`, so Spotlight does not show the build as a second Heimlich app.
+The script gives the bundle an ad hoc signature. macOS asks for Keychain permission again after each new build. See [Keychain permission](#keychain-permission). The folder name ends in `.noindex`, so Spotlight does not show the build as a second Heimlich app.
 
 ## Connections
 
@@ -103,8 +103,26 @@ Click a row in the sidebar, then press `Cmd+C`. Heimlich copies the name on the 
 ### Passwords
 
 - The connection file contains no passwords.
-- The release build keeps each password in the macOS Keychain, in the service `Heimlich`.
+- The release build keeps all passwords in one item of the macOS Keychain. The item has the service `Heimlich` and the account `passwords`.
+- The release build reads the item one time after each start of the app.
 - The debug build keeps each password in `secrets.json` in the data folder. The file has mode `0600`.
+
+#### Keychain permission
+
+The app has an ad hoc signature, so macOS identifies each build by the hash of its binary. After an update, macOS sees a different app and asks for permission to read the Keychain item.
+
+- macOS shows two dialogs, one after the other, when Heimlich reads the item for the first time after an update.
+- Click "Always Allow" in each dialog. macOS then does not ask again until the next update.
+- "Allow" permits one read only. macOS then asks again after the next start of the app.
+
+#### Passwords from version 0.2.0 and earlier versions
+
+Version 0.2.0 and the earlier versions kept one Keychain item for each connection. The account of such an item is the ID of the connection.
+
+- Heimlich moves the password of a connection to the shared item when it reads the password for the first time. macOS asks for permission one last time for each connection.
+- Heimlich then removes the old item. macOS can refuse the removal, because an older build made the item. In that condition, Heimlich replaces the password in the old item with a note.
+- You can delete an old item in the Keychain Access app.
+- Version 0.2.0 and the earlier versions cannot read a password after the move.
 
 ## Queries
 
@@ -345,6 +363,12 @@ Use servers that contain no important data:
 - One PostgreSQL test terminates its own server connections.
 
 The other PostgreSQL tests use a protocol stub, `tests/support/fake_postgres.rs`. The stub needs no server.
+
+One test writes to the login keychain, so `cargo test` skips it. The test uses the service `Heimlich Test` and removes its items. Run it with this command:
+
+```sh
+cargo test --lib stores_passwords_in_the_macos_keychain -- --ignored
+```
 
 ## UI driver
 
