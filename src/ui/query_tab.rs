@@ -1925,13 +1925,14 @@ impl QueryTab {
     }
 
     fn render_view_buttons(&self, cx: &mut Context<Self>) -> AnyElement {
-        let tree = self.view == ResultView::Tree;
+        let shows_tree = self.shows_tree(cx);
         let view_hint = self.hint("toggle_result_view", cx);
         let set_view = |view: ResultView| {
             cx.listener(move |this, _, window, cx| this.set_view(view, window, cx))
         };
         h_flex()
             .gap_1()
+            .flex_shrink_0()
             .child(
                 Button::new("view-table")
                     .ghost()
@@ -1946,7 +1947,7 @@ impl QueryTab {
                     .ghost()
                     .xsmall()
                     .icon(Lucide::ListTree)
-                    .selected(tree)
+                    .selected(self.view == ResultView::Tree)
                     .tooltip(format!("Show the documents as trees{view_hint}"))
                     .on_click(set_view(ResultView::Tree)),
             )
@@ -1959,35 +1960,113 @@ impl QueryTab {
                     .tooltip(format!("Show the documents as JSON{view_hint}"))
                     .on_click(set_view(ResultView::Json)),
             )
-            .when(tree, |this| {
-                this.child(
-                    Button::new("expand-all")
-                        .ghost()
-                        .xsmall()
-                        .icon(Lucide::ChevronsUpDown)
-                        .tooltip(format!(
-                            "Expand all documents recursively{}",
-                            self.hint("expand_all", cx)
-                        ))
-                        .on_click(cx.listener(|this, _, _, cx| {
-                            this.expand_all(true, cx);
-                        })),
-                )
-                .child(
-                    Button::new("collapse-all")
-                        .ghost()
-                        .xsmall()
-                        .icon(Lucide::ChevronsDownUp)
-                        .tooltip(format!(
-                            "Collapse all documents{}",
-                            self.hint("collapse_all", cx)
-                        ))
-                        .on_click(cx.listener(|this, _, _, cx| {
-                            this.expand_all(false, cx);
-                        })),
-                )
-            })
+            .child(
+                Button::new("expand-all")
+                    .ghost()
+                    .xsmall()
+                    .icon(Lucide::ChevronsUpDown)
+                    .disabled(!shows_tree)
+                    .tooltip(format!(
+                        "Expand all documents recursively{}",
+                        self.hint("expand_all", cx)
+                    ))
+                    .on_click(cx.listener(|this, _, _, cx| {
+                        this.expand_all(true, cx);
+                    })),
+            )
+            .child(
+                Button::new("collapse-all")
+                    .ghost()
+                    .xsmall()
+                    .icon(Lucide::ChevronsDownUp)
+                    .disabled(!shows_tree)
+                    .tooltip(format!(
+                        "Collapse all documents{}",
+                        self.hint("collapse_all", cx)
+                    ))
+                    .on_click(cx.listener(|this, _, _, cx| {
+                        this.expand_all(false, cx);
+                    })),
+            )
             .into_any_element()
+    }
+
+    fn render_selection_buttons(&self, selected: usize, cx: &mut Context<Self>) -> AnyElement {
+        let copy_hint = self.hint("copy_rows", cx);
+        let copy_tooltip = if selected > 1 {
+            format!("Copy as a JSON list{copy_hint}")
+        } else {
+            format!("Copy as JSON{copy_hint}")
+        };
+        let edit_tooltip = format!("Edit the selected {}{}", self.noun(), self.hint("edit_record", cx));
+        h_flex()
+            .gap_1()
+            .flex_shrink_0()
+            .child(
+                Button::new("copy-selection")
+                    .ghost()
+                    .xsmall()
+                    .icon(Lucide::Copy)
+                    .disabled(selected == 0)
+                    .tooltip(copy_tooltip)
+                    .on_click(cx.listener(|this, _, _, cx| this.copy_rows(cx))),
+            )
+            .child(
+                Button::new("edit-selection")
+                    .ghost()
+                    .xsmall()
+                    .icon(Lucide::Pencil)
+                    .disabled(selected != 1)
+                    .tooltip(edit_tooltip)
+                    .on_click(cx.listener(|this, _, window, cx| this.edit_selected(window, cx))),
+            )
+            .into_any_element()
+    }
+
+    fn render_pager(&self, cx: &mut Context<Self>) -> AnyElement {
+        let (has_previous, has_next) = match (&self.mode, &self.run) {
+            (Mode::Mongo(inputs), Run::Done { rows, .. }) if inputs.pageable => {
+                (inputs.skip > 0, *rows as u64 >= inputs.page_size)
+            }
+            _ => (false, false),
+        };
+        h_flex()
+            .gap_1()
+            .flex_shrink_0()
+            .child(
+                Button::new("previous-page")
+                    .ghost()
+                    .xsmall()
+                    .icon(IconName::ChevronLeft)
+                    .tooltip("Previous page")
+                    .disabled(!has_previous)
+                    .on_click(cx.listener(|this, _, window, cx| this.page(false, window, cx))),
+            )
+            .child(
+                Button::new("next-page")
+                    .ghost()
+                    .xsmall()
+                    .icon(IconName::ChevronRight)
+                    .tooltip("Next page")
+                    .disabled(!has_next)
+                    .on_click(cx.listener(|this, _, window, cx| this.page(true, window, cx))),
+            )
+            .into_any_element()
+    }
+
+    fn status_text(&self, selected: usize) -> String {
+        let mut parts = Vec::new();
+        match &self.run {
+            Run::Done {
+                summary, elapsed, ..
+            } => parts.push(format!("{summary} · {} ms", elapsed.as_millis())),
+            Run::Running { .. } => parts.push("Running…".to_string()),
+            _ => {}
+        }
+        if selected > 0 {
+            parts.push(format!("{selected} selected"));
+        }
+        parts.join(" · ")
     }
 
     fn render_status(&self, status: &Status, cx: &mut Context<Self>) -> AnyElement {
@@ -1997,26 +2076,9 @@ impl QueryTab {
             .connection(&self.conn_id)
             .map(|config| SharedString::from(config.name.clone()))
             .unwrap_or_else(|| "Deleted connection".into());
-        let result = match &self.run {
-            Run::Done {
-                summary, elapsed, ..
-            } => Some(SharedString::from(format!(
-                "{summary} · {} ms",
-                elapsed.as_millis()
-            ))),
-            Run::Running { .. } => Some("Running…".into()),
-            _ => None,
-        };
-        let pager = match (&self.mode, &self.run) {
-            (Mode::Mongo(inputs), Run::Done { rows, .. }) if inputs.pageable => {
-                Some((inputs.skip > 0, *rows as u64 >= inputs.page_size))
-            }
-            _ => None,
-        };
         let has_result = !self.table.read(cx).delegate().is_empty();
-        let (selected, _) = self.selection(cx);
-        let copy_hint = self.hint("copy_rows", cx);
-        let edit_tooltip = format!("Edit the selected {}{}", self.noun(), self.hint("edit_record", cx));
+        let selected = if has_result { self.selection(cx).0 } else { 0 };
+        let text = self.status_text(selected);
         h_flex()
             .h_7()
             .px_2()
@@ -2030,56 +2092,14 @@ impl QueryTab {
             .child(name)
             .child(status_label(status))
             .child(div().flex_1())
-            .when(has_result && selected > 0, |this| {
-                this.child(format!("{selected} selected")).child(
-                    Button::new("copy-selection")
-                        .ghost()
-                        .xsmall()
-                        .icon(Lucide::Copy)
-                        .tooltip(if selected == 1 {
-                            format!("Copy as JSON{copy_hint}")
-                        } else {
-                            format!("Copy as a JSON list{copy_hint}")
-                        })
-                        .on_click(cx.listener(|this, _, _, cx| this.copy_rows(cx))),
-                )
-                .when(selected == 1, |this| {
-                    this.child(
-                        Button::new("edit-selection")
-                            .ghost()
-                            .xsmall()
-                            .icon(Lucide::Pencil)
-                            .tooltip(edit_tooltip)
-                            .on_click(cx.listener(|this, _, window, cx| this.edit_selected(window, cx))),
-                    )
-                })
+            .when(!text.is_empty(), |this| {
+                this.child(div().min_w_0().truncate().child(text))
             })
-            .when(has_result && self.is_mongo(), |this| {
+            .child(self.render_selection_buttons(selected, cx))
+            .when(self.is_mongo(), |this| {
                 this.child(self.render_view_buttons(cx))
+                    .child(self.render_pager(cx))
             })
-            .children(result)
-            .children(pager.map(|(has_previous, has_next)| {
-                h_flex()
-                    .gap_1()
-                    .child(
-                        Button::new("previous-page")
-                            .ghost()
-                            .xsmall()
-                            .icon(IconName::ChevronLeft)
-                            .tooltip("Previous page")
-                            .disabled(!has_previous)
-                            .on_click(cx.listener(|this, _, window, cx| this.page(false, window, cx))),
-                    )
-                    .child(
-                        Button::new("next-page")
-                            .ghost()
-                            .xsmall()
-                            .icon(IconName::ChevronRight)
-                            .tooltip("Next page")
-                            .disabled(!has_next)
-                            .on_click(cx.listener(|this, _, window, cx| this.page(true, window, cx))),
-                    )
-            }))
             .into_any_element()
     }
 }

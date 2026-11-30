@@ -138,9 +138,18 @@ Click a row in a result to see the row as JSON.
 - Hold `Shift` and press `↑` or `↓` to extend the selection by one row. The opposite arrow makes the selection smaller.
 - Press `Cmd+A` to select all rows of the page.
 - Press `Cmd+C` to copy the selection. One row gives a JSON object. Two or more rows give a JSON list.
-- The status bar shows the number of selected rows and a copy button.
+- The status bar shows the number of selected rows. The copy button of the status bar copies the selection.
 
 The selection works in the table and in the document trees. In the JSON view, select text and press `Cmd+C`.
+
+### Status bar
+
+The status bar is at the bottom of a query tab. It shows the connection, the result summary, and the number of selected rows.
+
+- Each button of the status bar stays in the same position at all times.
+- A button that does not apply to the current view or selection is dimmed.
+- Each tab has a copy button and a pencil button.
+- A MongoDB tab also has one button for each result view, an expand button, a collapse button, and the page arrows.
 
 ### Text selection
 
@@ -354,6 +363,7 @@ Document trees:
 - Double-click the empty part of a row to expand it or to collapse it. A double-click on text selects a word.
 - Hold `Option` and click the arrow to expand or collapse all levels below it.
 - Press `Option+Cmd+]` to expand all documents fully. Press `Option+Cmd+[` to collapse all documents.
+- The status bar has a button for each of these two commands. The buttons are dimmed in the table and in the JSON view.
 - A right-click on a tree row shows more commands: Expand Recursively, Collapse Recursively, Copy Value, Copy Field Path, and Copy Document as JSON.
 
 JSON:
