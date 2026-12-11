@@ -15,7 +15,7 @@ use gpui_kit::{
 };
 
 use crate::actions::key_hint;
-use crate::db::ObjectKind;
+use crate::db::{Namespace, ObjectKind};
 use crate::model::{DbKind, GroupBy};
 use crate::state::{AppEvent, AppState, Status};
 use crate::ui::status_dot;
@@ -85,6 +85,48 @@ fn placeholder(parent: &SharedString, label: &'static str, nodes: &mut HashMap<S
     let id = node_id("p", &[parent.as_ref()]);
     nodes.insert(id.clone(), Node::Placeholder);
     TreeItem::new(id, label).disabled(true)
+}
+
+fn hidden_schema(kind: DbKind, namespaces: &[Namespace]) -> Option<&Namespace> {
+    match namespaces {
+        [only] if kind == DbKind::Postgres && only.name == "public" => Some(only),
+        _ => None,
+    }
+}
+
+fn object_items(
+    conn_id: &str,
+    parent: &SharedString,
+    is_expanded: bool,
+    namespace: &Namespace,
+    nodes: &mut HashMap<SharedString, Node>,
+    pending_loads: &mut Vec<(String, String)>,
+) -> Vec<TreeItem> {
+    match &namespace.objects {
+        None => {
+            if is_expanded {
+                pending_loads.push((conn_id.to_string(), namespace.name.clone()));
+            }
+            vec![placeholder(parent, "Loading…", nodes)]
+        }
+        Some(objects) if objects.is_empty() => vec![placeholder(parent, "Empty", nodes)],
+        Some(objects) => objects
+            .iter()
+            .map(|object| {
+                let object_node = node_id("o", &[conn_id, &namespace.name, &object.name]);
+                nodes.insert(
+                    object_node.clone(),
+                    Node::Object {
+                        conn_id: conn_id.to_string(),
+                        namespace: namespace.name.clone(),
+                        name: object.name.clone(),
+                        kind: object.kind,
+                    },
+                );
+                TreeItem::new(object_node, object.name.clone())
+            })
+            .collect(),
+    }
 }
 
 impl Sidebar {
@@ -201,57 +243,46 @@ impl Sidebar {
                         if self.open_connections.insert(config.id.clone()) {
                             self.expanded.insert(conn_node.clone());
                         }
+                        let namespaces = app.namespaces(&config.id);
                         if !app.namespaces_loaded(&config.id) {
                             conn_item = conn_item.child(placeholder(&conn_node, "Loading…", &mut nodes));
-                        } else if app.namespaces(&config.id).is_empty() {
+                        } else if namespaces.is_empty() {
                             conn_item = conn_item.child(placeholder(&conn_node, "Empty", &mut nodes));
                         }
-                        for namespace in app.namespaces(&config.id) {
-                            let namespace_node = node_id("n", &[&config.id, &namespace.name]);
-                            nodes.insert(
-                                namespace_node.clone(),
-                                Node::Namespace {
-                                    conn_id: config.id.clone(),
-                                    name: namespace.name.clone(),
-                                },
-                            );
-                            let is_expanded = self.expanded.contains(&namespace_node);
-                            let mut namespace_item =
-                                TreeItem::new(namespace_node.clone(), namespace.name.clone())
-                                    .expanded(is_expanded);
-                            match &namespace.objects {
-                                None => {
-                                    if is_expanded {
-                                        pending_loads.push((config.id.clone(), namespace.name.clone()));
-                                    }
-                                    namespace_item = namespace_item
-                                        .child(placeholder(&namespace_node, "Loading…", &mut nodes));
-                                }
-                                Some(objects) if objects.is_empty() => {
-                                    namespace_item = namespace_item
-                                        .child(placeholder(&namespace_node, "Empty", &mut nodes));
-                                }
-                                Some(objects) => {
-                                    for object in objects {
-                                        let object_node = node_id(
-                                            "o",
-                                            &[&config.id, &namespace.name, &object.name],
-                                        );
-                                        nodes.insert(
-                                            object_node.clone(),
-                                            Node::Object {
-                                                conn_id: config.id.clone(),
-                                                namespace: namespace.name.clone(),
-                                                name: object.name.clone(),
-                                                kind: object.kind,
-                                            },
-                                        );
-                                        namespace_item = namespace_item
-                                            .child(TreeItem::new(object_node, object.name.clone()));
-                                    }
-                                }
+                        if let Some(schema) = hidden_schema(config.kind, namespaces) {
+                            self.expanded.insert(node_id("n", &[&config.id, &schema.name]));
+                            conn_item = conn_item.children(object_items(
+                                &config.id,
+                                &conn_node,
+                                self.expanded.contains(&conn_node),
+                                schema,
+                                &mut nodes,
+                                &mut pending_loads,
+                            ));
+                        } else {
+                            for namespace in namespaces {
+                                let namespace_node = node_id("n", &[&config.id, &namespace.name]);
+                                nodes.insert(
+                                    namespace_node.clone(),
+                                    Node::Namespace {
+                                        conn_id: config.id.clone(),
+                                        name: namespace.name.clone(),
+                                    },
+                                );
+                                let is_expanded = self.expanded.contains(&namespace_node);
+                                let namespace_item =
+                                    TreeItem::new(namespace_node.clone(), namespace.name.clone())
+                                        .expanded(is_expanded)
+                                        .children(object_items(
+                                            &config.id,
+                                            &namespace_node,
+                                            is_expanded,
+                                            namespace,
+                                            &mut nodes,
+                                            &mut pending_loads,
+                                        ));
+                                conn_item = conn_item.child(namespace_item);
                             }
-                            conn_item = conn_item.child(namespace_item);
                         }
                     } else {
                         self.open_connections.remove(&config.id);
@@ -568,5 +599,75 @@ impl Render for Sidebar {
             .text_color(cx.theme().sidebar_foreground)
             .child(header)
             .child(body)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::db::DbObject;
+
+    fn schema(name: &str, tables: Option<&[&str]>) -> Namespace {
+        Namespace {
+            name: name.to_string(),
+            objects: tables.map(|tables| {
+                tables
+                    .iter()
+                    .map(|table| DbObject {
+                        name: table.to_string(),
+                        kind: ObjectKind::Table,
+                    })
+                    .collect()
+            }),
+        }
+    }
+
+    #[test]
+    fn hides_the_schema_level_for_a_lone_public_schema() {
+        let lone = [schema("public", Some(&["orders"]))];
+        assert_eq!(hidden_schema(DbKind::Postgres, &lone), Some(&lone[0]));
+    }
+
+    #[test]
+    fn keeps_the_schema_level_in_all_other_cases() {
+        let two = [schema("audit", Some(&[])), schema("public", Some(&["orders"]))];
+        assert_eq!(hidden_schema(DbKind::Postgres, &two), None);
+        assert_eq!(hidden_schema(DbKind::Postgres, &[schema("audit", Some(&["log"]))]), None);
+        assert_eq!(hidden_schema(DbKind::Mongodb, &[schema("public", Some(&["orders"]))]), None);
+        assert_eq!(hidden_schema(DbKind::Postgres, &[]), None);
+    }
+
+    #[test]
+    fn gives_the_objects_the_same_identifiers_below_each_parent() {
+        let namespace = schema("public", Some(&["orders", "users"]));
+        let mut nodes = HashMap::new();
+        let mut pending_loads = Vec::new();
+        let parent = node_id("c", &["conn"]);
+        let items = object_items("conn", &parent, true, &namespace, &mut nodes, &mut pending_loads);
+        let labels: Vec<&str> = items.iter().map(|item| item.label.as_ref()).collect();
+        assert_eq!(labels, ["orders", "users"]);
+        assert_eq!(items[0].id, node_id("o", &["conn", "public", "orders"]));
+        assert!(matches!(
+            nodes.get(&items[1].id),
+            Some(Node::Object { namespace, name, .. }) if namespace == "public" && name == "users"
+        ));
+        assert!(pending_loads.is_empty());
+    }
+
+    #[test]
+    fn shows_a_placeholder_for_an_empty_or_a_pending_namespace() {
+        let mut nodes = HashMap::new();
+        let mut pending_loads = Vec::new();
+        let parent = node_id("c", &["conn"]);
+        let empty = object_items("conn", &parent, true, &schema("public", Some(&[])), &mut nodes, &mut pending_loads);
+        assert_eq!(empty.len(), 1);
+        assert_eq!(empty[0].label.as_ref(), "Empty");
+        assert!(pending_loads.is_empty());
+        let pending = object_items("conn", &parent, true, &schema("shop", None), &mut nodes, &mut pending_loads);
+        assert_eq!(pending[0].label.as_ref(), "Loading…");
+        assert_eq!(pending_loads, [("conn".to_string(), "shop".to_string())]);
+        let collapsed = object_items("conn", &parent, false, &schema("logs", None), &mut nodes, &mut pending_loads);
+        assert_eq!(collapsed.len(), 1);
+        assert_eq!(pending_loads.len(), 1);
     }
 }

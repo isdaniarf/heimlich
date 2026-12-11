@@ -82,6 +82,12 @@ mongodb+srv://app@cluster0.example.net/shop
 postgres://app@db.example.internal:5432/shop?sslmode=require
 ```
 
+Expand a connection to see its content:
+
+- A MongoDB connection shows its databases. Each database shows its collections.
+- A PostgreSQL connection shows its schemas. Each schema shows its tables and its views.
+- If a PostgreSQL database has only the `public` schema, Heimlich hides the schema level. The tables and the views then show directly below the connection.
+
 A right-click on a connection shows more commands: Connect or Disconnect, New Query Tab, Refresh Schema, Copy Name, Edit, Duplicate, and Delete.
 
 ### Copy a name from the sidebar
