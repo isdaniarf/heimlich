@@ -10,8 +10,8 @@ use gpui_kit::component::{ActiveTheme as _, Icon, IconName, Sizable as _, h_flex
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::{
     AppContext as _, ClipboardItem, Context, Entity, EventEmitter, FocusHandle,
-    InteractiveElement as _, IntoElement, ParentElement as _, Render, SharedString, Styled as _,
-    Subscription, Window, div, px,
+    InteractiveElement as _, IntoElement, ParentElement as _, Render, ScrollStrategy, SharedString,
+    Styled as _, Subscription, Window, div, px,
 };
 
 use crate::actions::key_hint;
@@ -58,6 +58,11 @@ enum Node {
     Placeholder,
 }
 
+struct ConnectionInView {
+    conn_id: String,
+    was_connected: bool,
+}
+
 pub struct Sidebar {
     app: Entity<AppState>,
     tree: Entity<TreeState>,
@@ -65,6 +70,7 @@ pub struct Sidebar {
     expanded: HashSet<SharedString>,
     collapsed_groups: HashSet<SharedString>,
     open_connections: HashSet<String>,
+    connection_in_view: Option<ConnectionInView>,
     focus_handle: FocusHandle,
     copy_armed: bool,
     _subscriptions: Vec<Subscription>,
@@ -143,6 +149,7 @@ impl Sidebar {
             expanded: HashSet::new(),
             collapsed_groups: HashSet::new(),
             open_connections: HashSet::new(),
+            connection_in_view: None,
             focus_handle: cx.focus_handle(),
             copy_armed: false,
             _subscriptions: subscriptions,
@@ -159,6 +166,54 @@ impl Sidebar {
             | Node::Object { conn_id, .. } => Some(conn_id.clone()),
             Node::Group | Node::Placeholder => None,
         }
+    }
+
+    pub fn select_connection(&mut self, conn_id: &str, cx: &mut Context<Self>) {
+        let group = self
+            .app
+            .read(cx)
+            .groups()
+            .into_iter()
+            .find(|group| group.connections.iter().any(|config| config.id == conn_id));
+        if let Some(group) = group
+            && self.collapsed_groups.remove(&node_id("g", &[&group.label]))
+        {
+            self.rebuild(cx);
+        }
+        let conn_node = node_id("c", &[conn_id]);
+        self.tree.update(cx, |tree, cx| {
+            let index = tree.index_of(&conn_node);
+            tree.set_selected_index(index, cx);
+        });
+        self.connection_in_view = Some(ConnectionInView {
+            conn_id: conn_id.to_string(),
+            was_connected: false,
+        });
+        self.keep_connection_in_view(cx);
+    }
+
+    fn keep_connection_in_view(&mut self, cx: &mut Context<Self>) {
+        let Some(target) = self.connection_in_view.as_mut() else {
+            return;
+        };
+        let app = self.app.read(cx);
+        let waits_for_content = match app.status(&target.conn_id) {
+            Status::Connected => {
+                !app.namespaces_loaded(&target.conn_id)
+                    && !std::mem::replace(&mut target.was_connected, true)
+            }
+            status => status.is_busy(),
+        };
+        let conn_node = node_id("c", &[&target.conn_id]);
+        if !waits_for_content {
+            self.connection_in_view = None;
+        }
+        self.tree.update(cx, |tree, _| {
+            if let Some(index) = tree.index_of(&conn_node) {
+                tree.scroll_handle()
+                    .scroll_to_item_strict(index, ScrollStrategy::Center);
+            }
+        });
     }
 
     pub fn selected_object(&self, cx: &gpui_kit::App) -> Option<(String, String, String)> {
@@ -188,7 +243,17 @@ impl Sidebar {
 
     fn on_app_event(&mut self, _: Entity<AppState>, event: &AppEvent, cx: &mut Context<Self>) {
         match event {
-            AppEvent::ConnectionsChanged | AppEvent::SessionChanged(_) => self.rebuild(cx),
+            AppEvent::ConnectionsChanged => self.rebuild(cx),
+            AppEvent::SessionChanged(conn_id) => {
+                self.rebuild(cx);
+                let is_in_view = self
+                    .connection_in_view
+                    .as_ref()
+                    .is_some_and(|target| &target.conn_id == conn_id);
+                if is_in_view {
+                    self.keep_connection_in_view(cx);
+                }
+            }
             AppEvent::KeymapChanged => cx.notify(),
             AppEvent::ConnectionLost(_)
             | AppEvent::Reconnected(_)
@@ -310,6 +375,7 @@ impl Sidebar {
 
     fn on_row_click(&mut self, node: &Node, cx: &mut Context<Self>) {
         self.copy_armed = true;
+        self.connection_in_view = None;
         match node {
             Node::Connection(conn_id) => cx.emit(SidebarEvent::OpenConnection(conn_id.clone())),
             Node::Object {

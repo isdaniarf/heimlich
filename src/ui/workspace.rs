@@ -23,8 +23,8 @@ use gpui_kit::{
 
 use crate::actions::{
     self, COMMANDS, CancelQuery, CloseTab, CollapseAll, CopySidebarName, DisconnectConnection,
-    ExpandAll, ExportConnections, ExportConnectionsWithPasswords, FIXED_SHORTCUTS, Hide,
-    HideOthers, ImportConnections, Minimize, NewConnection, NewQueryTab, NextTab, OpenSettings,
+    ExpandAll, ExportConnections, ExportConnectionsWithPasswords, FIXED_SHORTCUTS, GoToConnection,
+    Hide, HideOthers, ImportConnections, Minimize, NewConnection, NewQueryTab, NextTab, OpenSettings,
     PreviousTab, QuickOpen as QuickOpenAction, Quit, RefreshConnection, RunQuery, SelectTab,
     ShowCollectionInfo, ShowShortcuts, ToggleGrouping, ToggleQueryMode, ToggleResultView,
     ToggleSidebar, first_keys, key_hint, parse_keys, sections,
@@ -35,6 +35,7 @@ use crate::state::{AppEvent, AppState, Status};
 use crate::store::Store;
 use crate::ui::collection_tab::{CollectionTab, CollectionTabEvent};
 use crate::ui::connection_form::ConnectionForm;
+use crate::ui::connection_picker::ConnectionPicker;
 use crate::ui::query_tab::{QueryTab, QueryTabEvent, TabTarget};
 use crate::ui::quick_open::{QuickOpen, Target};
 use crate::ui::settings_tab::SettingsTab;
@@ -208,6 +209,7 @@ impl Workspace {
         bind(cx, window, weak.clone(), Self::show_shortcuts);
         bind(cx, window, weak.clone(), Self::open_settings);
         bind(cx, window, weak.clone(), Self::quick_open);
+        bind(cx, window, weak.clone(), Self::pick_connection);
         bind(cx, window, weak.clone(), Self::show_collection_info);
         bind(cx, window, weak.clone(), Self::toggle_query_mode);
         bind(cx, window, weak.clone(), Self::toggle_result_view);
@@ -436,6 +438,27 @@ impl Workspace {
         self.open_tab(conn_id, target, window, cx);
     }
 
+    fn open_connection(&mut self, conn_id: &str, window: &mut Window, cx: &mut Context<Self>) {
+        self.app.update(cx, |app, cx| app.connect(conn_id, cx));
+        let belongs = |tab: &TabEntry| tab.view.conn_id(cx).as_deref() == Some(conn_id);
+        if self.tabs.get(self.active).is_some_and(belongs) {
+            return;
+        }
+        match self.tabs.iter().position(belongs) {
+            Some(index) => self.activate(index, window, cx),
+            None => self.open_tab(conn_id, TabTarget::Blank, window, cx),
+        }
+    }
+
+    pub fn go_to_connection(&mut self, conn_id: &str, window: &mut Window, cx: &mut Context<Self>) {
+        self.open_connection(conn_id, window, cx);
+        self.sidebar
+            .update(cx, |sidebar, cx| sidebar.select_connection(conn_id, cx));
+        if let Some(tab) = self.tabs.get(self.active) {
+            tab.view.focus(window, cx);
+        }
+    }
+
     fn on_sidebar_event(
         &mut self,
         _: &Entity<Sidebar>,
@@ -445,17 +468,7 @@ impl Workspace {
     ) {
         match event {
             SidebarEvent::NewConnection => ConnectionForm::open(self.app.clone(), None, window, cx),
-            SidebarEvent::OpenConnection(conn_id) => {
-                self.app.update(cx, |app, cx| app.connect(conn_id, cx));
-                let belongs = |tab: &TabEntry| tab.view.conn_id(cx).as_ref() == Some(conn_id);
-                if self.tabs.get(self.active).is_some_and(belongs) {
-                    return;
-                }
-                match self.tabs.iter().position(belongs) {
-                    Some(index) => self.activate(index, window, cx),
-                    None => self.open_tab(conn_id, TabTarget::Blank, window, cx),
-                }
-            }
+            SidebarEvent::OpenConnection(conn_id) => self.open_connection(conn_id, window, cx),
             SidebarEvent::NewQueryTab(conn_id) => {
                 self.app.update(cx, |app, cx| app.connect(conn_id, cx));
                 self.open_tab(conn_id, TabTarget::Blank, window, cx);
@@ -675,6 +688,13 @@ impl Workspace {
             return;
         }
         QuickOpen::open(self.app.clone(), cx.entity().downgrade(), window, cx);
+    }
+
+    fn pick_connection(&mut self, _: &GoToConnection, window: &mut Window, cx: &mut Context<Self>) {
+        if window.has_active_dialog(cx) {
+            return;
+        }
+        ConnectionPicker::open(self.app.clone(), cx.entity().downgrade(), window, cx);
     }
 
     fn show_collection_info(
@@ -990,6 +1010,7 @@ impl Workspace {
             .child(div().pb_2().child("Select a connection in the sidebar to open it."))
             .child(hint("new_connection", "New connection"))
             .child(hint("new_query_tab", "New query tab"))
+            .child(hint("go_to_connection", "Go to a connection"))
             .child(hint("quick_open", "Go to a collection or a table"))
             .child(hint("open_settings", "Settings"))
             .child(hint("show_shortcuts", "All keyboard shortcuts"))

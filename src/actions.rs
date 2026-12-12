@@ -44,6 +44,7 @@ actions!(
         ShowShortcuts,
         OpenSettings,
         QuickOpen,
+        GoToConnection,
         Minimize,
         Hide,
         HideOthers,
@@ -90,6 +91,7 @@ macro_rules! command {
 
 pub const COMMANDS: &[Command] = &[
     command!("new_connection", "General", "New connection", &["cmd-n"], EVERYWHERE, NewConnection),
+    command!("go_to_connection", "General", "Go to a connection", &["cmd-k"], EVERYWHERE, GoToConnection),
     command!("quick_open", "General", "Go to a collection or a table", &["cmd-p"], EVERYWHERE, QuickOpen),
     command!("open_settings", "General", "Open the settings", &["cmd-,"], EVERYWHERE, OpenSettings),
     command!("show_shortcuts", "General", "Show keyboard shortcuts", &["cmd-/"], EVERYWHERE, ShowShortcuts),
@@ -319,6 +321,7 @@ fn menus() -> Vec<Menu> {
             vec![
                 MenuItem::action("New Connection…", NewConnection),
                 MenuItem::action("New Query Tab", NewQueryTab),
+                MenuItem::action("Go to Connection…", GoToConnection),
                 MenuItem::action("Go to Collection or Table…", QuickOpen),
                 MenuItem::separator(),
                 MenuItem::action("Import Connections…", ImportConnections),

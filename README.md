@@ -24,6 +24,7 @@ Heimlich is a minimalist macOS database client for MongoDB and PostgreSQL. It us
 - Select many rows or documents and copy them as a JSON list.
 - Select text in a result with the pointer and copy it.
 - Copy the name of a sidebar element with `Cmd+C`.
+- Go to a connection by its name with `Cmd+K`.
 - Go to a collection or a table by its name with `Cmd+P`.
 - See the statistics, the indexes, and the validation rules of a MongoDB collection. Create, change, hide, and drop an index.
 - Continue to work after a connection loss. Heimlich reconnects automatically.
@@ -89,6 +90,15 @@ Expand a connection to see its content:
 - If a PostgreSQL database has only the `public` schema, Heimlich hides the schema level. The tables and the views then show directly below the connection.
 
 A right-click on a connection shows more commands: Connect or Disconnect, New Query Tab, Refresh Schema, Copy Name, Edit, Duplicate, and Delete.
+
+### Go to a connection
+
+- Press `Cmd+K` to open a text field above the window.
+- Type a part of a name. Heimlich shows the connections that match.
+- You can also type the category or the database type, for example `staging mongo`.
+- Use the arrow keys to select a connection. Press `Enter` to open it.
+- Heimlich connects, selects the connection in the sidebar, and shows a query tab of the connection.
+- The list contains all saved connections. The open connections are first.
 
 ### Copy a name from the sidebar
 
@@ -422,6 +432,7 @@ These are the default shortcuts.
 | Keys | Action |
 | --- | --- |
 | `Cmd+N` | New connection |
+| `Cmd+K` | Go to a connection |
 | `Cmd+P` | Go to a collection or a table |
 | `Cmd+,` | Open the settings |
 | `Cmd+/` | Show keyboard shortcuts |

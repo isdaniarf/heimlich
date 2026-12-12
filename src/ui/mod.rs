@@ -1,5 +1,6 @@
 pub mod collection_tab;
 pub mod connection_form;
+pub mod connection_picker;
 pub mod doc_tree;
 pub mod edit;
 pub mod mongo_complete;
