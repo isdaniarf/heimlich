@@ -13,7 +13,7 @@ use gpui_kit::{
 
 use crate::actions::{COMMANDS, Command, conflict, keys_text, parse_keys, sections};
 use crate::prefs::{
-    DEFAULT_FIND_LIMIT, MAX_FIND_LIMIT, MIN_FIND_LIMIT, MongoQueryMode, Preferences, ResultView,
+    DEFAULT_FIND_LIMIT, MAX_FIND_LIMIT, MIN_FIND_LIMIT, Preferences, PreviewSide, ResultView,
     ThemeChoice,
 };
 use crate::state::AppState;
@@ -224,23 +224,24 @@ impl SettingsTab {
                 ),
             )
             .group(
+                SettingGroup::new().title("Results").item(
+                    SettingItem::new(
+                        "Preview position",
+                        SettingField::dropdown(
+                            options(&PreviewSide::ALL, PreviewSide::key, PreviewSide::label),
+                            read(&self.app, |prefs| prefs.preview_side.key()),
+                            write(&self.app, |prefs, value| {
+                                prefs.preview_side = PreviewSide::from_key(value).unwrap_or_default();
+                            }),
+                        )
+                        .default_value(PreviewSide::default().key()),
+                    )
+                    .description("The preview of the selected document or row shows on this side of the table."),
+                ),
+            )
+            .group(
                 SettingGroup::new()
                     .title("MongoDB")
-                    .item(
-                        SettingItem::new(
-                            "Query mode",
-                            SettingField::dropdown(
-                                options(&MongoQueryMode::ALL, MongoQueryMode::key, MongoQueryMode::label),
-                                read(&self.app, |prefs| prefs.mongo_query_mode.key()),
-                                write(&self.app, |prefs, value| {
-                                    prefs.mongo_query_mode =
-                                        MongoQueryMode::from_key(value).unwrap_or_default();
-                                }),
-                            )
-                            .default_value(MongoQueryMode::default().key()),
-                        )
-                        .description("A new MongoDB tab starts in this mode. Each tab can change its mode."),
-                    )
                     .item(
                         SettingItem::new(
                             "Result view",

@@ -697,23 +697,11 @@ pub fn highlight_match(query: &str, item: &CompletionItem) -> Vec<Range<usize>> 
 
 type FieldLoad = Shared<Task<Arc<Vec<String>>>>;
 
-enum Source {
-    Shell { database: Entity<InputState> },
-    Pipeline { namespace: Entity<InputState> },
-}
-
 pub struct MongoCompletion {
     app: Entity<AppState>,
     conn_id: String,
-    source: Source,
+    database: Entity<InputState>,
     pending: Rc<RefCell<HashMap<String, FieldLoad>>>,
-}
-
-pub fn pipeline_context(collection: &str, typed: &str) -> String {
-    format!(
-        "db.getCollection({}).aggregate({typed}",
-        serde_json::to_string(collection).unwrap_or_default()
-    )
 }
 
 impl MongoCompletion {
@@ -721,28 +709,8 @@ impl MongoCompletion {
         Self {
             app,
             conn_id,
-            source: Source::Shell { database },
+            database,
             pending: Rc::default(),
-        }
-    }
-
-    pub fn for_pipeline(app: Entity<AppState>, conn_id: String, namespace: Entity<InputState>) -> Self {
-        Self {
-            app,
-            conn_id,
-            source: Source::Pipeline { namespace },
-            pending: Rc::default(),
-        }
-    }
-
-    fn context(&self, typed: String, cx: &App) -> (String, String) {
-        match &self.source {
-            Source::Shell { database } => (typed, database.read(cx).value().trim().to_string()),
-            Source::Pipeline { namespace } => {
-                let namespace = namespace.read(cx).value();
-                let (database, collection) = namespace.trim().split_once('.').unwrap_or_default();
-                (pipeline_context(collection, &typed), database.to_string())
-            }
         }
     }
 
@@ -829,7 +797,8 @@ impl CompletionProvider for MongoCompletion {
         _: &mut Window,
         cx: &mut App,
     ) -> Task<Result<CompletionResponse>> {
-        let (before, default_database) = self.context(text.slice(0..offset).to_string(), cx);
+        let before = text.slice(0..offset).to_string();
+        let default_database = self.database.read(cx).value().trim().to_string();
         let analysis = analyze(&before);
         let invoked = trigger.trigger_kind == CompletionTriggerKind::INVOKED;
         let prefix = analysis.prefix.clone();
@@ -1020,7 +989,7 @@ mod tests {
         assert_eq!(suggest("db.orders.updateOne({ "), keys("orders", Operators::Query));
         assert_eq!(suggest("db.orders.aggregate([{ "), keys("orders", Operators::Stage));
         assert_eq!(suggest("db.orders.aggregate([{ $match: { a: 1 } }, { $"), keys("orders", Operators::Stage));
-        let in_pipeline = |typed: &str| analyze(&pipeline_context("my-orders", typed));
+        let in_pipeline = |typed: &str| analyze(&format!("db.getCollection(\"my-orders\").aggregate({typed}"));
         assert_eq!(in_pipeline("[\n  { $ma").suggest, keys("my-orders", Operators::Stage));
         assert_eq!(in_pipeline("[\n  { $ma").prefix, "$ma");
         assert_eq!(in_pipeline("{ ").suggest, keys("my-orders", Operators::Stage));

@@ -93,6 +93,12 @@ pub enum Op {
     DatabaseStats,
 }
 
+pub fn writes_collection(pipeline: &[Document]) -> bool {
+    pipeline
+        .last()
+        .is_some_and(|stage| stage.contains_key("$out") || stage.contains_key("$merge"))
+}
+
 impl Statement {
     pub fn pageable_find(&self) -> Option<&FindSpec> {
         match self {
@@ -123,19 +129,20 @@ impl Statement {
     }
 
     pub fn changes_schema(&self) -> bool {
-        matches!(
-            self,
-            Statement::Command(ShellCommand {
-                op: Op::Drop
-                    | Op::CreateCollection { .. }
-                    | Op::RunCommand(_)
-                    | Op::InsertOne(_)
-                    | Op::InsertMany(_)
-                    | Op::Update { upsert: true, .. }
-                    | Op::Replace { upsert: true, .. },
-                ..
-            })
-        )
+        let Statement::Command(command) = self else {
+            return false;
+        };
+        match &command.op {
+            Op::Drop
+            | Op::CreateCollection { .. }
+            | Op::RunCommand(_)
+            | Op::InsertOne(_)
+            | Op::InsertMany(_)
+            | Op::Update { upsert: true, .. }
+            | Op::Replace { upsert: true, .. } => true,
+            Op::Aggregate { pipeline } => writes_collection(pipeline),
+            _ => false,
+        }
     }
 
     pub fn target(&self) -> Option<(Option<&str>, &str)> {
@@ -769,75 +776,41 @@ fn collection_reference(collection: &str) -> String {
     }
 }
 
-pub fn pipeline_text(stages: &[String]) -> String {
-    if stages.is_empty() {
-        return String::new();
-    }
-    format!("[\n  {}\n]", stages.join(",\n  "))
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct FindFields {
+    pub filter: String,
+    pub projection: String,
+    pub sort: String,
+    pub limit: String,
 }
 
-pub fn fields_pipeline(filter: &str, sort: &str) -> String {
-    let stage = |name: &str, text: &str| {
-        let text = text.trim();
-        (!text.is_empty()).then(|| format!("{{ {name}: {text} }}"))
-    };
-    let stages: Vec<String> = [stage("$match", filter), stage("$sort", sort)]
-        .into_iter()
-        .flatten()
-        .collect();
-    pipeline_text(&stages)
-}
-
-pub fn aggregate_statement(collection: &str, pipeline: &str) -> String {
-    let pipeline = pipeline.trim();
-    format!(
-        "{}.aggregate({})",
-        collection_reference(collection),
-        if pipeline.is_empty() { "[]" } else { pipeline }
-    )
-}
-
-pub fn aggregate_pipeline(statement: &Statement) -> Option<String> {
-    let Statement::Command(ShellCommand {
-        op: Op::Aggregate { pipeline },
-        ..
-    }) = statement
-    else {
-        return None;
-    };
-    let stages: Vec<String> = pipeline
-        .iter()
-        .map(|stage| shell_text(&Bson::Document(stage.clone())))
-        .collect();
-    Some(pipeline_text(&stages))
-}
-
-pub fn find_statement(
-    collection: &str,
-    filter: &str,
-    sort: &str,
-    limit: &str,
-) -> String {
+pub fn find_statement(collection: &str, fields: &FindFields) -> String {
     let mut text = collection_reference(collection);
-    let filter = filter.trim();
-    text.push_str(&format!(".find({})", if filter.is_empty() { "{}" } else { filter }));
-    if !sort.trim().is_empty() {
-        text.push_str(&format!(".sort({})", sort.trim()));
+    let filter = fields.filter.trim();
+    let filter = if filter.is_empty() { "{}" } else { filter };
+    let projection = fields.projection.trim();
+    if projection.is_empty() {
+        text.push_str(&format!(".find({filter})"));
+    } else {
+        text.push_str(&format!(".find({filter}, {projection})"));
     }
-    if !limit.trim().is_empty() {
-        text.push_str(&format!(".limit({})", limit.trim()));
+    if !fields.sort.trim().is_empty() {
+        text.push_str(&format!(".sort({})", fields.sort.trim()));
+    }
+    if !fields.limit.trim().is_empty() {
+        text.push_str(&format!(".limit({})", fields.limit.trim()));
     }
     text
 }
 
-pub fn find_fields(statement: &Statement) -> Option<(String, String, String)> {
+pub fn find_fields(statement: &Statement) -> Option<FindFields> {
     let Statement::Command(ShellCommand {
         op: Op::Find(spec), ..
     }) = statement
     else {
         return None;
     };
-    if spec.projection.is_some() || spec.skip.is_some() || spec.count {
+    if spec.skip.is_some() || spec.count {
         return None;
     }
     let text = |document: &Document| {
@@ -847,11 +820,12 @@ pub fn find_fields(statement: &Statement) -> Option<(String, String, String)> {
             shell_text(&Bson::Document(document.clone()))
         }
     };
-    Some((
-        text(&spec.filter),
-        spec.sort.as_ref().map(text).unwrap_or_default(),
-        spec.limit.map(|limit| limit.to_string()).unwrap_or_default(),
-    ))
+    Some(FindFields {
+        filter: text(&spec.filter),
+        projection: spec.projection.as_ref().map(text).unwrap_or_default(),
+        sort: spec.sort.as_ref().map(text).unwrap_or_default(),
+        limit: spec.limit.map(|limit| limit.to_string()).unwrap_or_default(),
+    })
 }
 
 #[cfg(test)]
@@ -1027,19 +1001,51 @@ mod tests {
 
     #[test]
     fn converts_between_the_fields_and_the_text() {
+        let fields = FindFields {
+            filter: "{ status: \"PAID\" }".into(),
+            projection: String::new(),
+            sort: "{ total: -1 }".into(),
+            limit: "50".into(),
+        };
+        let text = "db.orders.find({ status: \"PAID\" }).sort({ total: -1 }).limit(50)";
+        assert_eq!(find_statement("orders", &fields), text);
         assert_eq!(
-            find_statement("orders", "{ status: \"PAID\" }", "{ total: -1 }", "50"),
-            "db.orders.find({ status: \"PAID\" }).sort({ total: -1 }).limit(50)"
+            find_statement("my-orders", &FindFields::default()),
+            "db.getCollection(\"my-orders\").find({})"
         );
-        assert_eq!(find_statement("my-orders", "", "", ""), "db.getCollection(\"my-orders\").find({})");
-        let statement = parse_statement("db.orders.find({ status: \"PAID\" }).sort({ total: -1 }).limit(50)").unwrap();
+        let statement = parse_statement(text).unwrap();
         assert_eq!(statement.target(), Some((None, "orders")));
-        assert_eq!(
-            find_fields(&statement),
-            Some(("{ status: \"PAID\" }".into(), "{ total: -1 }".into(), "50".into()))
-        );
+        assert_eq!(find_fields(&statement), Some(fields));
         assert_eq!(find_fields(&parse_statement("db.orders.find().skip(5)").unwrap()), None);
         assert_eq!(find_fields(&parse_statement("db.orders.drop()").unwrap()), None);
+    }
+
+    #[test]
+    fn converts_a_projection_between_the_fields_and_the_text() {
+        let fields = FindFields {
+            filter: String::new(),
+            projection: "{ total: 1, _id: 0 }".into(),
+            sort: String::new(),
+            limit: String::new(),
+        };
+        let text = "db.orders.find({}, { total: 1, _id: 0 })";
+        assert_eq!(find_statement("orders", &fields), text);
+        assert_eq!(find_fields(&parse_statement(text).unwrap()), Some(fields.clone()));
+        assert_eq!(
+            find_fields(&parse_statement("db.orders.find().project({ total: 1, _id: 0 })").unwrap()),
+            Some(fields)
+        );
+    }
+
+    #[test]
+    fn finds_the_pipelines_that_write_to_a_collection() {
+        let writes = |text: &str| parse_statement(text).unwrap().changes_schema();
+        assert!(writes("db.orders.aggregate([{ $match: {} }, { $out: 'copy' }])"));
+        assert!(writes("db.orders.aggregate([{ $merge: { into: 'copy' } }])"));
+        assert!(!writes("db.orders.aggregate([{ $match: { status: 'PAID' } }])"));
+        assert!(!writes("db.orders.aggregate([])"));
+        assert!(!writes("db.orders.find()"));
+        assert!(writes("db.orders.drop()"));
     }
 
     #[test]
@@ -1061,30 +1067,5 @@ mod tests {
         assert_eq!(editable("db.orders.aggregate([])"), None);
         assert_eq!(editable("db.orders.distinct('a')"), None);
         assert_eq!(editable("show dbs"), None);
-    }
-
-    #[test]
-    fn converts_between_the_pipeline_and_the_text() {
-        assert_eq!(fields_pipeline(" ", ""), "");
-        assert_eq!(
-            fields_pipeline("{ status: \"PAID\" }", " { total: -1 } "),
-            "[\n  { $match: { status: \"PAID\" } },\n  { $sort: { total: -1 } }\n]"
-        );
-        assert_eq!(fields_pipeline("", "{ total: -1 }"), "[\n  { $sort: { total: -1 } }\n]");
-        assert_eq!(aggregate_statement("orders", ""), "db.orders.aggregate([])");
-        assert_eq!(
-            aggregate_statement("my-orders", " [ { $count: \"n\" } ] "),
-            "db.getCollection(\"my-orders\").aggregate([ { $count: \"n\" } ])"
-        );
-        let statement = parse_statement(
-            "db.orders.aggregate([{ $match: { status: 'PAID' } }, { $group: { _id: '$city', total: { $sum: '$total' } } }])",
-        )
-        .unwrap();
-        assert_eq!(
-            aggregate_pipeline(&statement).unwrap(),
-            "[\n  { $match: { status: \"PAID\" } },\n  { $group: { _id: \"$city\", total: { $sum: \"$total\" } } }\n]"
-        );
-        assert_eq!(aggregate_pipeline(&parse_statement("db.orders.aggregate()").unwrap()).unwrap(), "");
-        assert_eq!(aggregate_pipeline(&parse_statement("db.orders.find()").unwrap()), None);
     }
 }

@@ -41,51 +41,6 @@ impl ThemeChoice {
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
-pub enum MongoQueryMode {
-    #[default]
-    Fields,
-    Pipeline,
-    Shell,
-}
-
-impl MongoQueryMode {
-    pub const ALL: [MongoQueryMode; 3] = [
-        MongoQueryMode::Fields,
-        MongoQueryMode::Pipeline,
-        MongoQueryMode::Shell,
-    ];
-
-    pub fn key(self) -> &'static str {
-        match self {
-            MongoQueryMode::Fields => "fields",
-            MongoQueryMode::Pipeline => "pipeline",
-            MongoQueryMode::Shell => "shell",
-        }
-    }
-
-    pub fn label(self) -> &'static str {
-        match self {
-            MongoQueryMode::Fields => "Fields (collection, filter, sort, limit)",
-            MongoQueryMode::Pipeline => "Pipeline (collection, aggregation stages, limit)",
-            MongoQueryMode::Shell => "Free text (shell syntax)",
-        }
-    }
-
-    pub fn next(self) -> Self {
-        match self {
-            MongoQueryMode::Fields => MongoQueryMode::Pipeline,
-            MongoQueryMode::Pipeline => MongoQueryMode::Shell,
-            MongoQueryMode::Shell => MongoQueryMode::Fields,
-        }
-    }
-
-    pub fn from_key(key: &str) -> Option<Self> {
-        Self::ALL.into_iter().find(|mode| mode.key() == key)
-    }
-}
-
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "lowercase")]
 pub enum ResultView {
     #[default]
     Table,
@@ -125,12 +80,49 @@ impl ResultView {
     }
 }
 
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum PreviewSide {
+    #[default]
+    Right,
+    Bottom,
+}
+
+impl PreviewSide {
+    pub const ALL: [PreviewSide; 2] = [PreviewSide::Right, PreviewSide::Bottom];
+
+    pub fn key(self) -> &'static str {
+        match self {
+            PreviewSide::Right => "right",
+            PreviewSide::Bottom => "bottom",
+        }
+    }
+
+    pub fn label(self) -> &'static str {
+        match self {
+            PreviewSide::Right => "Right side",
+            PreviewSide::Bottom => "Bottom",
+        }
+    }
+
+    pub fn other(self) -> Self {
+        match self {
+            PreviewSide::Right => PreviewSide::Bottom,
+            PreviewSide::Bottom => PreviewSide::Right,
+        }
+    }
+
+    pub fn from_key(key: &str) -> Option<Self> {
+        Self::ALL.into_iter().find(|side| side.key() == key)
+    }
+}
+
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct Preferences {
     pub theme: ThemeChoice,
-    pub mongo_query_mode: MongoQueryMode,
     pub mongo_result_view: ResultView,
+    pub preview_side: PreviewSide,
     pub find_limit: i64,
     pub keybindings: BTreeMap<String, Option<String>>,
 }
@@ -139,8 +131,8 @@ impl Default for Preferences {
     fn default() -> Self {
         Self {
             theme: ThemeChoice::default(),
-            mongo_query_mode: MongoQueryMode::default(),
             mongo_result_view: ResultView::default(),
+            preview_side: PreviewSide::default(),
             find_limit: DEFAULT_FIND_LIMIT,
             keybindings: BTreeMap::new(),
         }
@@ -162,8 +154,8 @@ mod tests {
     fn missing_fields_use_the_defaults() {
         let prefs: Preferences = serde_json::from_str(r#"{ "theme": "dark" }"#).unwrap();
         assert_eq!(prefs.theme, ThemeChoice::Dark);
-        assert_eq!(prefs.mongo_query_mode, MongoQueryMode::Fields);
         assert_eq!(prefs.mongo_result_view, ResultView::Table);
+        assert_eq!(prefs.preview_side, PreviewSide::Right);
         assert_eq!(prefs.find_limit, DEFAULT_FIND_LIMIT);
         assert!(prefs.keybindings.is_empty());
     }
@@ -182,16 +174,23 @@ mod tests {
     }
 
     #[test]
-    fn reads_each_query_mode_and_changes_to_the_next_mode() {
-        for mode in MongoQueryMode::ALL {
-            let text = format!(r#"{{ "mongo_query_mode": "{}" }}"#, mode.key());
+    fn reads_each_preview_side_and_changes_to_the_other_side() {
+        for side in PreviewSide::ALL {
+            let text = format!(r#"{{ "preview_side": "{}" }}"#, side.key());
             let prefs: Preferences = serde_json::from_str(&text).unwrap();
-            assert_eq!(prefs.mongo_query_mode, mode);
-            assert_eq!(MongoQueryMode::from_key(mode.key()), Some(mode));
+            assert_eq!(prefs.preview_side, side);
+            assert_eq!(PreviewSide::from_key(side.key()), Some(side));
+            assert_eq!(side.other().other(), side);
         }
-        assert_eq!(MongoQueryMode::Fields.next(), MongoQueryMode::Pipeline);
-        assert_eq!(MongoQueryMode::Pipeline.next(), MongoQueryMode::Shell);
-        assert_eq!(MongoQueryMode::Shell.next(), MongoQueryMode::Fields);
+        assert_eq!(PreviewSide::Right.other(), PreviewSide::Bottom);
+    }
+
+    #[test]
+    fn ignores_the_query_mode_of_an_old_settings_file() {
+        let text = r#"{ "theme": "dark", "mongo_query_mode": "pipeline", "find_limit": 20 }"#;
+        let prefs: Preferences = serde_json::from_str(text).unwrap();
+        assert_eq!(prefs.theme, ThemeChoice::Dark);
+        assert_eq!(prefs.find_limit, 20);
     }
 
     #[test]

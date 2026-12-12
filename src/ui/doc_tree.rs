@@ -230,6 +230,10 @@ fn flatten(
     rows
 }
 
+fn first_document_open(documents: &[Bson]) -> HashSet<String> {
+    documents.first().map(|_| 0.to_string()).into_iter().collect()
+}
+
 fn container_paths(value: &Bson, path: &str, paths: &mut Vec<String>) {
     match value {
         Bson::Document(fields) => {
@@ -381,7 +385,7 @@ impl DocTree {
     pub fn set_documents(&mut self, documents: Vec<Document>, first_number: u64, cx: &mut Context<Self>) {
         self.documents = documents.into_iter().map(Bson::Document).collect();
         self.first_number = first_number;
-        self.expanded.clear();
+        self.expanded = first_document_open(&self.documents);
         self.selection = Selection::default();
         self.menu_row = None;
         self.scroll = UniformListScrollHandle::new();
@@ -1121,6 +1125,24 @@ mod tests {
         let rows = flatten(&documents(), 51, &HashSet::new(), None);
         assert_eq!(labels(&rows), ["51 = _id: 7 · 5 fields", "52 = 1 field"]);
         assert!(rows.iter().all(|row| row.expandable && !row.expanded));
+    }
+
+    #[test]
+    fn a_new_result_shows_the_fields_of_the_first_document_only() {
+        let rows = flatten(&documents(), 1, &first_document_open(&documents()), None);
+        assert_eq!(
+            labels(&rows),
+            [
+                "1 = _id: 7 · 5 fields",
+                "  _id = 7",
+                "  status = \"PAID\"",
+                "  customer = { 2 fields }",
+                "  items = [ 2 items ]",
+                "  tags = [ 0 items ]",
+                "2 = 1 field",
+            ]
+        );
+        assert!(first_document_open(&[]).is_empty());
     }
 
     #[test]

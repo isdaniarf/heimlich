@@ -5,8 +5,8 @@ use heimlich::db::edit::{document_update, row_update, single_table};
 use heimlich::db::mongo::Page;
 use heimlich::db::mongo_shell::parse_script;
 use heimlich::db::postgres::browse_sql;
-use heimlich::db::shell_json::{parse_document, parse_pipeline};
-use heimlich::db::{AggregateRequest, FindRequest, ObjectKind, Session, runtime};
+use heimlich::db::shell_json::parse_document;
+use heimlich::db::{FindRequest, ObjectKind, Session, runtime};
 use heimlich::model::{DbKind, strip_password, with_password};
 use mongodb::bson::{Document, doc};
 use tokio::task::JoinHandle;
@@ -47,6 +47,7 @@ fn find(database: &str, collection: &str, filter: &str, sort: &str, skip: u64, l
         database: database.to_string(),
         collection: collection.to_string(),
         filter: parse_document(filter).unwrap(),
+        projection: None,
         sort: (!sort.is_empty()).then_some(sort),
         skip,
         limit,
@@ -95,6 +96,14 @@ fn mongo_session_lists_and_finds_documents() {
         assert_eq!(output.summary, "Documents 3 to 7");
         assert_eq!(output.documents.len(), 5);
 
+        let projected = FindRequest {
+            projection: Some(doc! {"total": 1, "_id": 0}),
+            ..find(database, "orders", "{ status: 'PAID' }", "{ total: -1 }", 0, 2)
+        };
+        let output = session.find(projected).await.unwrap();
+        assert_eq!(output.columns, ["total"]);
+        assert_eq!(output.rows, [[Some("240".to_string())], [Some("220".to_string())]]);
+
         let output = session
             .find(find(database, "customers", "", "", 0, 50))
             .await
@@ -123,7 +132,7 @@ fn mongo_session_lists_and_finds_documents() {
 }
 
 #[test]
-fn mongo_session_runs_a_pipeline_in_pages() {
+fn mongo_session_runs_a_pipeline_statement() {
     let Some(uri) = mongo_uri() else { return };
     runtime().block_on(async {
         let database = "heimlich_test_pipeline";
@@ -139,33 +148,27 @@ fn mongo_session_runs_a_pipeline_in_pages() {
             .await
             .unwrap();
         let session = Session::connect(DbKind::Mongodb, &uri).await.unwrap();
-        let aggregate = |pipeline: &str, skip: u64, limit: i64| AggregateRequest {
-            database: database.to_string(),
-            collection: "orders".to_string(),
-            pipeline: parse_pipeline(pipeline).unwrap(),
-            skip,
-            limit,
+        let mongo = session.as_mongo().unwrap();
+        let run = async |text: &str| {
+            let statements = parse_script(text).unwrap();
+            let page = Page { skip: 0, limit: 5 };
+            mongo.run_statement(&statements[0], database, page).await
         };
-        let groups = "[ { $group: { _id: '$city', total: { $sum: '$total' }, orders: { $sum: 1 } } }, { $sort: { _id: 1 } } ]";
 
-        let output = session.aggregate(aggregate(groups, 0, 5)).await.unwrap();
+        let output = run(
+            "db.orders.aggregate([ { $group: { _id: '$city', total: { $sum: '$total' }, orders: { $sum: 1 } } }, { $sort: { _id: 1 } } ])",
+        )
+        .await
+        .unwrap();
         assert_eq!(output.columns, ["_id", "total", "orders"]);
-        let ids: Vec<&str> = output.rows.iter().map(|row| row[0].as_deref().unwrap()).collect();
-        assert_eq!(ids, ["city-00", "city-01", "city-02", "city-03", "city-04"]);
+        assert_eq!(output.rows.len(), 12);
+        assert_eq!(output.rows[0][0].as_deref(), Some("city-00"));
         assert_eq!(output.rows[0][1].as_deref(), Some("360"));
-        assert_eq!(output.summary, "Documents 1 to 5");
+        assert_eq!(output.summary, "12 documents");
 
-        let output = session.aggregate(aggregate(groups, 10, 5)).await.unwrap();
-        let ids: Vec<&str> = output.rows.iter().map(|row| row[0].as_deref().unwrap()).collect();
-        assert_eq!(ids, ["city-10", "city-11"]);
-        assert_eq!(output.summary, "Documents 11 to 12");
-        assert_eq!(output.offset, 10);
-
-        let output = session.aggregate(aggregate("", 0, 50)).await.unwrap();
-        assert_eq!(output.rows.len(), 30);
-
-        let copy = "[ { $match: { total: { $gte: 250 } } }, { $out: 'large_orders' } ]";
-        let output = session.aggregate(aggregate(copy, 0, 5)).await.unwrap();
+        let copy = "db.orders.aggregate([ { $match: { total: { $gte: 250 } } }, { $out: 'large_orders' } ])";
+        assert!(parse_script(copy).unwrap()[0].changes_schema());
+        let output = run(copy).await.unwrap();
         assert!(output.rows.is_empty());
         assert_eq!(output.summary, "The pipeline wrote its result to a collection.");
         let copied = client
@@ -176,10 +179,7 @@ fn mongo_session_runs_a_pipeline_in_pages() {
             .unwrap();
         assert_eq!(copied, 6);
 
-        let error = session
-            .aggregate(aggregate("[ { $badStage: 1 } ]", 0, 5))
-            .await
-            .unwrap_err();
+        let error = run("db.orders.aggregate([ { $badStage: 1 } ])").await.unwrap_err();
         assert!(!error.connection_lost, "{error}");
         assert!(error.message.contains("$badStage"), "{error}");
 

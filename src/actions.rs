@@ -115,7 +115,7 @@ pub const COMMANDS: &[Command] = &[
     command!(
         "toggle_query_mode",
         "Query",
-        "Change the MongoDB query mode",
+        "Show or hide the MongoDB filter bar",
         &["alt-cmd-m"],
         EVERYWHERE,
         ToggleQueryMode
@@ -353,7 +353,7 @@ fn menus() -> Vec<Menu> {
                 MenuItem::action("Run", RunQuery),
                 MenuItem::action("Stop", CancelQuery),
                 MenuItem::separator(),
-                MenuItem::action("Change MongoDB Query Mode", ToggleQueryMode),
+                MenuItem::action("Show or Hide MongoDB Filter Bar", ToggleQueryMode),
                 MenuItem::action("Change Result View", ToggleResultView),
                 MenuItem::separator(),
                 MenuItem::action("Expand All Documents", ExpandAll),

@@ -18,27 +18,6 @@ pub fn parse_value(text: &str) -> Result<Bson, String> {
     Bson::try_from(value).map_err(|error| format!("The query is not valid: {error}"))
 }
 
-const PIPELINE_HELP: &str =
-    "The pipeline must be a list of stages, for example [ { $match: { status: \"PAID\" } } ].";
-
-pub fn parse_pipeline(text: &str) -> Result<Vec<Document>, String> {
-    if text.trim().is_empty() {
-        return Ok(Vec::new());
-    }
-    let stages = match parse_value(text)? {
-        Bson::Array(stages) => stages,
-        Bson::Document(stage) => return Ok(vec![stage]),
-        _ => return Err(PIPELINE_HELP.into()),
-    };
-    stages
-        .into_iter()
-        .map(|stage| match stage {
-            Bson::Document(stage) => Ok(stage),
-            _ => Err(PIPELINE_HELP.to_string()),
-        })
-        .collect()
-}
-
 fn is_plain_key(key: &str) -> bool {
     let mut chars = key.chars();
     chars.next().is_some_and(is_identifier_start) && chars.all(is_identifier_part)
@@ -367,19 +346,6 @@ mod tests {
     fn accepts_extended_json() {
         let document = parse_document(r#"{ "_id": { "$oid": "65f0c0a1b2c3d4e5f6a7b8c9" } }"#).unwrap();
         assert!(matches!(document.get("_id"), Some(Bson::ObjectId(_))));
-    }
-
-    #[test]
-    fn parses_a_pipeline() {
-        assert_eq!(parse_pipeline("  ").unwrap(), Vec::<Document>::new());
-        assert_eq!(
-            parse_pipeline("[\n  { $match: { status: 'PAID' } },\n  { $sort: { total: -1 } },\n]").unwrap(),
-            vec![doc! { "$match": { "status": "PAID" } }, doc! { "$sort": { "total": -1 } }]
-        );
-        assert_eq!(parse_pipeline("{ $count: 'n' }").unwrap(), vec![doc! { "$count": "n" }]);
-        assert!(parse_pipeline("[1, 2]").unwrap_err().contains("list of stages"));
-        assert!(parse_pipeline("5").unwrap_err().contains("list of stages"));
-        assert!(parse_pipeline("[ { $match: ").is_err());
     }
 
     #[test]
