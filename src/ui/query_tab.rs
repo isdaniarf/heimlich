@@ -49,7 +49,7 @@ use crate::ui::{status_dot, status_label};
 const BROWSE_LIMIT: usize = 200;
 const EDIT_ERROR_MAX_HEIGHT: f32 = 96.;
 const SQL_EDITOR_HEIGHT: f32 = 220.;
-const SHELL_EDITOR_HEIGHT: f32 = 180.;
+const SHELL_EDITOR_HEIGHT: f32 = 108.;
 const PREVIEW_WIDTH: f32 = 460.;
 const PREVIEW_HEIGHT: f32 = 260.;
 
