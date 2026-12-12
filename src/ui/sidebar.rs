@@ -1,4 +1,5 @@
 use std::collections::{HashMap, HashSet};
+use std::rc::Rc;
 
 use gpui_kit::assets::IconName as Lucide;
 use gpui_kit::component::button::{Button, ButtonVariants as _};
@@ -16,8 +17,8 @@ use gpui_kit::{
 
 use crate::actions::key_hint;
 use crate::db::{Namespace, ObjectKind};
-use crate::model::{DbKind, GroupBy};
-use crate::state::{AppEvent, AppState, Status};
+use crate::model::{ConnectionConfig, DbKind, GroupBy};
+use crate::state::{AppEvent, AppState, ConnectionFolder, Status};
 use crate::ui::status_dot;
 
 const SEPARATOR: char = '\u{1f}';
@@ -38,12 +39,20 @@ pub enum SidebarEvent {
         name: String,
     },
     Edit(String),
+    MoveToFolder(String),
+    RenameFolder(Vec<String>),
     Delete(String),
+}
+
+struct Group {
+    key: String,
+    folder: Option<Vec<String>>,
+    connections: Vec<String>,
 }
 
 #[derive(Clone)]
 enum Node {
-    Group,
+    Group(Rc<Group>),
     Connection(String),
     Namespace {
         conn_id: String,
@@ -68,7 +77,6 @@ pub struct Sidebar {
     tree: Entity<TreeState>,
     nodes: HashMap<SharedString, Node>,
     expanded: HashSet<SharedString>,
-    collapsed_groups: HashSet<SharedString>,
     open_connections: HashSet<String>,
     connection_in_view: Option<ConnectionInView>,
     focus_handle: FocusHandle,
@@ -135,6 +143,97 @@ fn object_items(
     }
 }
 
+struct TreeBuilder<'a> {
+    app: &'a AppState,
+    nodes: &'a mut HashMap<SharedString, Node>,
+    expanded: &'a mut HashSet<SharedString>,
+    open_connections: &'a mut HashSet<String>,
+    pending_loads: &'a mut Vec<(String, String)>,
+}
+
+impl TreeBuilder<'_> {
+    fn children(&mut self, folder: &ConnectionFolder) -> Vec<TreeItem> {
+        let mut items: Vec<TreeItem> = folder
+            .folders
+            .iter()
+            .map(|child| self.folder_item(child))
+            .collect();
+        items.extend(folder.connections.iter().map(|config| self.connection_item(config)));
+        items
+    }
+
+    fn folder_item(&mut self, folder: &ConnectionFolder) -> TreeItem {
+        let id = node_id("g", &[&folder.key]);
+        self.nodes.insert(
+            id.clone(),
+            Node::Group(Rc::new(Group {
+                key: folder.key.clone(),
+                folder: folder.path.clone(),
+                connections: folder.connection_ids(),
+            })),
+        );
+        TreeItem::new(id, folder.name.clone())
+            .expanded(!self.app.is_group_closed(&folder.key))
+            .children(self.children(folder))
+    }
+
+    fn connection_item(&mut self, config: &ConnectionConfig) -> TreeItem {
+        let conn_node = node_id("c", &[&config.id]);
+        self.nodes
+            .insert(conn_node.clone(), Node::Connection(config.id.clone()));
+        let mut conn_item = TreeItem::new(conn_node.clone(), config.name.clone());
+        if self.app.status(&config.id).is_open() {
+            if self.open_connections.insert(config.id.clone()) {
+                self.expanded.insert(conn_node.clone());
+            }
+            let namespaces = self.app.namespaces(&config.id);
+            if !self.app.namespaces_loaded(&config.id) {
+                conn_item = conn_item.child(placeholder(&conn_node, "Loading…", self.nodes));
+            } else if namespaces.is_empty() {
+                conn_item = conn_item.child(placeholder(&conn_node, "Empty", self.nodes));
+            }
+            if let Some(schema) = hidden_schema(config.kind, namespaces) {
+                self.expanded
+                    .insert(node_id("n", &[&config.id, &schema.name]));
+                conn_item = conn_item.children(object_items(
+                    &config.id,
+                    &conn_node,
+                    self.expanded.contains(&conn_node),
+                    schema,
+                    self.nodes,
+                    self.pending_loads,
+                ));
+            } else {
+                for namespace in namespaces {
+                    let namespace_node = node_id("n", &[&config.id, &namespace.name]);
+                    self.nodes.insert(
+                        namespace_node.clone(),
+                        Node::Namespace {
+                            conn_id: config.id.clone(),
+                            name: namespace.name.clone(),
+                        },
+                    );
+                    let is_expanded = self.expanded.contains(&namespace_node);
+                    let namespace_item = TreeItem::new(namespace_node.clone(), namespace.name.clone())
+                        .expanded(is_expanded)
+                        .children(object_items(
+                            &config.id,
+                            &namespace_node,
+                            is_expanded,
+                            namespace,
+                            self.nodes,
+                            self.pending_loads,
+                        ));
+                    conn_item = conn_item.child(namespace_item);
+                }
+            }
+        } else {
+            self.open_connections.remove(&config.id);
+        }
+        conn_item.expanded(self.expanded.contains(&conn_node))
+    }
+}
+
 impl Sidebar {
     pub fn new(app: Entity<AppState>, _: &mut Window, cx: &mut Context<Self>) -> Self {
         let tree = cx.new(|cx| TreeState::new(cx));
@@ -147,7 +246,6 @@ impl Sidebar {
             tree,
             nodes: HashMap::new(),
             expanded: HashSet::new(),
-            collapsed_groups: HashSet::new(),
             open_connections: HashSet::new(),
             connection_in_view: None,
             focus_handle: cx.focus_handle(),
@@ -164,20 +262,22 @@ impl Sidebar {
             Node::Connection(conn_id)
             | Node::Namespace { conn_id, .. }
             | Node::Object { conn_id, .. } => Some(conn_id.clone()),
-            Node::Group | Node::Placeholder => None,
+            Node::Group(_) | Node::Placeholder => None,
         }
     }
 
     pub fn select_connection(&mut self, conn_id: &str, cx: &mut Context<Self>) {
-        let group = self
-            .app
-            .read(cx)
-            .groups()
+        let keys = self.app.read(cx).tree().keys_to(conn_id).unwrap_or_default();
+        let closed: Vec<String> = keys
             .into_iter()
-            .find(|group| group.connections.iter().any(|config| config.id == conn_id));
-        if let Some(group) = group
-            && self.collapsed_groups.remove(&node_id("g", &[&group.label]))
-        {
+            .filter(|key| self.app.read(cx).is_group_closed(key))
+            .collect();
+        if !closed.is_empty() {
+            self.app.update(cx, |app, cx| {
+                for key in &closed {
+                    app.set_group_closed(key, false, cx);
+                }
+            });
             self.rebuild(cx);
         }
         let conn_node = node_id("c", &[conn_id]);
@@ -265,8 +365,10 @@ impl Sidebar {
     fn on_tree_event(&mut self, _: Entity<TreeState>, event: &TreeEvent, cx: &mut Context<Self>) {
         match event {
             TreeEvent::Expanded(id) => match self.nodes.get(id) {
-                Some(Node::Group) => {
-                    self.collapsed_groups.remove(id);
+                Some(Node::Group(group)) => {
+                    let key = group.key.clone();
+                    self.app
+                        .update(cx, |app, cx| app.set_group_closed(&key, false, cx));
                 }
                 Some(Node::Namespace { conn_id, name }) => {
                     self.expanded.insert(id.clone());
@@ -279,8 +381,10 @@ impl Sidebar {
                 }
             },
             TreeEvent::Collapsed(id) => match self.nodes.get(id) {
-                Some(Node::Group) => {
-                    self.collapsed_groups.insert(id.clone());
+                Some(Node::Group(group)) => {
+                    let key = group.key.clone();
+                    self.app
+                        .update(cx, |app, cx| app.set_group_closed(&key, true, cx));
                 }
                 _ => {
                     self.expanded.remove(id);
@@ -291,73 +395,18 @@ impl Sidebar {
 
     fn rebuild(&mut self, cx: &mut Context<Self>) {
         let mut nodes = HashMap::new();
-        let mut items = Vec::new();
         let mut pending_loads = Vec::new();
-        {
+        let items = {
             let app = self.app.read(cx);
-            for group in app.groups() {
-                let group_id = node_id("g", &[&group.label]);
-                nodes.insert(group_id.clone(), Node::Group);
-                let mut group_item = TreeItem::new(group_id.clone(), group.label.clone())
-                    .expanded(!self.collapsed_groups.contains(&group_id));
-                for config in &group.connections {
-                    let conn_node = node_id("c", &[&config.id]);
-                    nodes.insert(conn_node.clone(), Node::Connection(config.id.clone()));
-                    let mut conn_item = TreeItem::new(conn_node.clone(), config.name.clone());
-                    if app.status(&config.id).is_open() {
-                        if self.open_connections.insert(config.id.clone()) {
-                            self.expanded.insert(conn_node.clone());
-                        }
-                        let namespaces = app.namespaces(&config.id);
-                        if !app.namespaces_loaded(&config.id) {
-                            conn_item = conn_item.child(placeholder(&conn_node, "Loading…", &mut nodes));
-                        } else if namespaces.is_empty() {
-                            conn_item = conn_item.child(placeholder(&conn_node, "Empty", &mut nodes));
-                        }
-                        if let Some(schema) = hidden_schema(config.kind, namespaces) {
-                            self.expanded.insert(node_id("n", &[&config.id, &schema.name]));
-                            conn_item = conn_item.children(object_items(
-                                &config.id,
-                                &conn_node,
-                                self.expanded.contains(&conn_node),
-                                schema,
-                                &mut nodes,
-                                &mut pending_loads,
-                            ));
-                        } else {
-                            for namespace in namespaces {
-                                let namespace_node = node_id("n", &[&config.id, &namespace.name]);
-                                nodes.insert(
-                                    namespace_node.clone(),
-                                    Node::Namespace {
-                                        conn_id: config.id.clone(),
-                                        name: namespace.name.clone(),
-                                    },
-                                );
-                                let is_expanded = self.expanded.contains(&namespace_node);
-                                let namespace_item =
-                                    TreeItem::new(namespace_node.clone(), namespace.name.clone())
-                                        .expanded(is_expanded)
-                                        .children(object_items(
-                                            &config.id,
-                                            &namespace_node,
-                                            is_expanded,
-                                            namespace,
-                                            &mut nodes,
-                                            &mut pending_loads,
-                                        ));
-                                conn_item = conn_item.child(namespace_item);
-                            }
-                        }
-                    } else {
-                        self.open_connections.remove(&config.id);
-                    }
-                    conn_item = conn_item.expanded(self.expanded.contains(&conn_node));
-                    group_item = group_item.child(conn_item);
-                }
-                items.push(group_item);
-            }
-        }
+            let mut builder = TreeBuilder {
+                app,
+                nodes: &mut nodes,
+                expanded: &mut self.expanded,
+                open_connections: &mut self.open_connections,
+                pending_loads: &mut pending_loads,
+            };
+            builder.children(&app.tree())
+        };
         self.nodes = nodes;
         self.tree.update(cx, |tree, cx| {
             let selected = tree.selected_item().map(|item| item.id.clone());
@@ -388,7 +437,7 @@ impl Sidebar {
                 namespace: namespace.clone(),
                 name: name.clone(),
             }),
-            Node::Group | Node::Namespace { .. } | Node::Placeholder => {}
+            Node::Group(_) | Node::Namespace { .. } | Node::Placeholder => {}
         }
     }
 
@@ -420,14 +469,44 @@ impl Sidebar {
             );
         let text = div().flex_1().min_w_0().truncate().child(label.clone());
         let row = match &node {
-            Node::Group => row.child(
-                div()
-                    .flex_1()
-                    .text_xs()
-                    .font_weight(gpui_kit::FontWeight::SEMIBOLD)
-                    .text_color(muted)
-                    .child(label),
-            ),
+            Node::Group(group) => {
+                let app = self.app.read(cx);
+                let is_open = entry.is_expanded();
+                let hides_open_connection =
+                    !is_open && group.connections.iter().any(|id| app.status(id).is_open());
+                let name = if group.folder.is_some() {
+                    let icon = if is_open {
+                        Lucide::FolderOpen
+                    } else {
+                        Lucide::Folder
+                    };
+                    row.child(Icon::new(icon).small().text_color(muted))
+                        .child(text)
+                } else {
+                    row.child(
+                        div()
+                            .flex_1()
+                            .text_xs()
+                            .font_weight(gpui_kit::FontWeight::SEMIBOLD)
+                            .text_color(muted)
+                            .child(label),
+                    )
+                };
+                name.child(
+                    div()
+                        .flex_shrink_0()
+                        .text_xs()
+                        .text_color(muted)
+                        .child(group.connections.len().to_string()),
+                )
+                .child(
+                    div()
+                        .size(px(8.))
+                        .flex_shrink_0()
+                        .rounded_full()
+                        .when(hides_open_connection, |dot| dot.bg(cx.theme().success)),
+                )
+            }
             Node::Connection(conn_id) => {
                 let app = self.app.read(cx);
                 let status = app.status(conn_id);
@@ -488,6 +567,12 @@ impl Sidebar {
             })
         };
         match self.nodes.get(&entry.item().id) {
+            Some(Node::Group(group)) => match &group.folder {
+                Some(path) => menu
+                    .item(item("Rename…", SidebarEvent::RenameFolder(path.clone())))
+                    .item(copy_name),
+                None => menu,
+            },
             Some(Node::Connection(conn_id)) => {
                 let status = self.app.read(cx).status(conn_id);
                 let duplicate = {
@@ -512,6 +597,7 @@ impl Sidebar {
                 .item(copy_name)
                 .separator()
                 .item(item("Edit…", SidebarEvent::Edit(conn_id.clone())))
+                .item(item("Move to Folder…", SidebarEvent::MoveToFolder(conn_id.clone())))
                 .item(duplicate)
                 .separator()
                 .item(item("Delete…", SidebarEvent::Delete(conn_id.clone())))

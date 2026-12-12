@@ -1,4 +1,4 @@
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::io::Write as _;
 use std::os::unix::fs::{OpenOptionsExt as _, PermissionsExt as _};
@@ -14,6 +14,7 @@ use crate::prefs::Preferences;
 const STORE_FILE: &str = "connections.json";
 const SECRETS_FILE: &str = "secrets.json";
 const PREFERENCES_FILE: &str = "settings.json";
+const SIDEBAR_FILE: &str = "sidebar.json";
 const KEYCHAIN_SERVICE: &str = "Heimlich";
 const VAULT_ACCOUNT: &str = "passwords";
 const MOVED_MARK: &str = "Heimlich moved this password to the account \"passwords\".";
@@ -222,6 +223,12 @@ pub struct StoreData {
     pub connections: Vec<ConnectionConfig>,
 }
 
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct SidebarState {
+    pub closed: BTreeSet<String>,
+}
+
 #[derive(Clone)]
 pub struct Store {
     dir: PathBuf,
@@ -290,6 +297,21 @@ impl Store {
             &self.dir.join(PREFERENCES_FILE),
             &serde_json::to_string_pretty(preferences)?,
         )
+    }
+
+    pub fn load_sidebar(&self) -> Result<SidebarState> {
+        let path = self.dir.join(SIDEBAR_FILE);
+        match fs::read_to_string(&path) {
+            Ok(text) => serde_json::from_str(&text)
+                .with_context(|| format!("{} is not a valid sidebar file.", path.display())),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(SidebarState::default()),
+            Err(error) => Err(error).with_context(|| format!("Cannot read {}.", path.display())),
+        }
+    }
+
+    pub fn save_sidebar(&self, sidebar: &SidebarState) -> Result<()> {
+        fs::create_dir_all(&self.dir)?;
+        write_private(&self.dir.join(SIDEBAR_FILE), &serde_json::to_string_pretty(sidebar)?)
     }
 
     pub fn password(&self, id: &str) -> Result<Option<String>> {

@@ -6,7 +6,7 @@ use gpui_kit::{
     Styled as _, Subscription, WeakEntity, Window, div, px,
 };
 
-use crate::model::DbKind;
+use crate::model::{DbKind, folder_path};
 use crate::state::{AppState, Status};
 use crate::ui::quick_open::fuzzy_score;
 use crate::ui::status_dot;
@@ -26,9 +26,11 @@ pub struct Choice {
 
 impl Choice {
     fn location(&self) -> String {
-        match &self.category {
-            Some(category) => format!("{category} · {}", self.kind.label()),
-            None => self.kind.label().to_string(),
+        let path = self.category.as_deref().map(folder_path).unwrap_or_default();
+        if path.is_empty() {
+            self.kind.label().to_string()
+        } else {
+            format!("{} · {}", path.join(" / "), self.kind.label())
         }
     }
 
@@ -250,6 +252,20 @@ mod tests {
         assert_eq!(names(&rank(&saved(), "mongo")), ["audit staging", "audit dev"]);
         assert_eq!(names(&rank(&saved(), "postgres staging")), ["shop staging"]);
         assert_eq!(names(&rank(&saved(), "dev audit")), ["audit dev"]);
+    }
+
+    #[test]
+    fn matches_each_folder_of_the_category_path() {
+        let all = vec![
+            choice("account", DbKind::Postgres, Some("dev/enterprise"), Status::Disconnected),
+            choice("account", DbKind::Postgres, Some("staging/enterprise"), Status::Disconnected),
+            choice("lfs", DbKind::Mongodb, Some("dev"), Status::Disconnected),
+        ];
+        assert_eq!(all[0].location(), "dev / enterprise · PostgreSQL");
+        let ranked = rank(&all, "enterprise dev");
+        assert_eq!(ranked.len(), 1);
+        assert_eq!(ranked[0].category.as_deref(), Some("dev/enterprise"));
+        assert_eq!(rank(&all, "dev").len(), 2);
     }
 
     #[test]

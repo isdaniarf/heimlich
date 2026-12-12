@@ -36,6 +36,7 @@ use crate::store::Store;
 use crate::ui::collection_tab::{CollectionTab, CollectionTabEvent};
 use crate::ui::connection_form::ConnectionForm;
 use crate::ui::connection_picker::ConnectionPicker;
+use crate::ui::folder_dialog::{MoveToFolder, RenameFolder};
 use crate::ui::query_tab::{QueryTab, QueryTabEvent, TabTarget};
 use crate::ui::quick_open::{QuickOpen, Target};
 use crate::ui::settings_tab::SettingsTab;
@@ -486,6 +487,10 @@ impl Workspace {
             SidebarEvent::Edit(conn_id) => {
                 ConnectionForm::open(self.app.clone(), Some(conn_id.clone()), window, cx)
             }
+            SidebarEvent::MoveToFolder(conn_id) => {
+                MoveToFolder::open(self.app.clone(), conn_id, window, cx)
+            }
+            SidebarEvent::RenameFolder(path) => RenameFolder::open(self.app.clone(), path, window, cx),
             SidebarEvent::Delete(conn_id) => self.confirm_delete(conn_id, window, cx),
         }
     }

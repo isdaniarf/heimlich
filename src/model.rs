@@ -65,8 +65,8 @@ impl ConnectionConfig {
         Ok((config, draft.password))
     }
 
-    pub fn category_label(&self) -> &str {
-        self.category.as_deref().unwrap_or(UNCATEGORIZED)
+    pub fn folder_path(&self) -> Vec<String> {
+        self.category.as_deref().map(folder_path).unwrap_or_default()
     }
 
     pub fn host(&self) -> String {
@@ -74,7 +74,20 @@ impl ConnectionConfig {
     }
 }
 
-pub const UNCATEGORIZED: &str = "Uncategorized";
+pub const FOLDER_SEPARATOR: char = '/';
+
+pub fn folder_path(category: &str) -> Vec<String> {
+    category
+        .split(FOLDER_SEPARATOR)
+        .map(str::trim)
+        .filter(|part| !part.is_empty())
+        .map(str::to_string)
+        .collect()
+}
+
+pub fn category_of(path: &[String]) -> Option<String> {
+    (!path.is_empty()).then(|| path.join(&FOLDER_SEPARATOR.to_string()))
+}
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ConnectionDraft {
@@ -103,10 +116,7 @@ impl ConnectionDraft {
             "" => default_name(&uri),
             name => name.to_string(),
         };
-        let category = category
-            .map(str::trim)
-            .filter(|category| !category.is_empty())
-            .map(str::to_string);
+        let category = category.and_then(|category| category_of(&folder_path(category)));
         Ok(ConnectionDraft {
             name,
             kind,
@@ -293,6 +303,23 @@ mod tests {
         assert_eq!(draft.category.as_deref(), Some("Staging"));
         assert_eq!(draft.uri, "mongodb://app@localhost:27017/shop");
         assert_eq!(draft.password.as_deref(), Some("secret"));
+    }
+
+    #[test]
+    fn reads_a_category_as_a_folder_path() {
+        let parts = |values: &[&str]| values.iter().map(|value| value.to_string()).collect::<Vec<_>>();
+        assert_eq!(folder_path("dev"), parts(&["dev"]));
+        assert_eq!(folder_path(" dev / enterprise /"), parts(&["dev", "enterprise"]));
+        assert_eq!(folder_path("dev//core"), parts(&["dev", "core"]));
+        assert_eq!(folder_path(" / "), Vec::<String>::new());
+        assert_eq!(category_of(&parts(&["dev", "enterprise"])).as_deref(), Some("dev/enterprise"));
+        assert_eq!(category_of(&[]), None);
+
+        let uri = "postgres://app@localhost/shop";
+        let draft = ConnectionDraft::parse("shop", Some(" dev / enterprise "), uri).unwrap();
+        assert_eq!(draft.category.as_deref(), Some("dev/enterprise"));
+        let draft = ConnectionDraft::parse("shop", Some(" / "), uri).unwrap();
+        assert_eq!(draft.category, None);
     }
 
     #[test]

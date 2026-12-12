@@ -7,9 +7,9 @@ use anyhow::Result;
 use gpui_kit::{Context, EventEmitter, SharedString, Task};
 
 use crate::db::{self, DbError, DbObject, Namespace, Session};
-use crate::model::{ConnectionConfig, ConnectionDraft, DbKind, GroupBy, UNCATEGORIZED};
+use crate::model::{ConnectionConfig, ConnectionDraft, DbKind, GroupBy, category_of};
 use crate::prefs::Preferences;
-use crate::store::{Store, StoreData, export_connections, parse_import};
+use crate::store::{SidebarState, Store, StoreData, export_connections, parse_import};
 
 const HEALTH_INTERVAL: Duration = Duration::from_secs(4);
 const PING_FAILURES_BEFORE_LOSS: u8 = 2;
@@ -57,9 +57,83 @@ pub struct ImportSummary {
     pub skipped: usize,
 }
 
-pub struct ConnectionGroup {
-    pub label: String,
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct ConnectionFolder {
+    pub name: String,
+    pub key: String,
+    pub path: Option<Vec<String>>,
+    pub folders: Vec<ConnectionFolder>,
     pub connections: Vec<ConnectionConfig>,
+}
+
+impl ConnectionFolder {
+    fn of_kind(kind: DbKind, connections: Vec<ConnectionConfig>) -> Self {
+        Self {
+            name: kind.label().to_string(),
+            key: format!("type/{}", kind.label()),
+            path: None,
+            folders: Vec::new(),
+            connections,
+        }
+    }
+
+    fn of_path(path: &[String]) -> Self {
+        Self {
+            name: path.last().cloned().unwrap_or_default(),
+            key: folder_key(path),
+            path: Some(path.to_vec()),
+            folders: Vec::new(),
+            connections: Vec::new(),
+        }
+    }
+
+    fn insert(&mut self, path: &[String], depth: usize, config: &ConnectionConfig) {
+        let Some(name) = path.get(depth) else {
+            self.connections.push(config.clone());
+            return;
+        };
+        let index = match self.folders.iter().position(|folder| &folder.name == name) {
+            Some(index) => index,
+            None => {
+                self.folders.push(ConnectionFolder::of_path(&path[..=depth]));
+                self.folders.len() - 1
+            }
+        };
+        self.folders[index].insert(path, depth + 1, config);
+    }
+
+    fn sort(&mut self) {
+        self.folders
+            .sort_by(|left, right| (left.name.to_lowercase(), &left.name).cmp(&(right.name.to_lowercase(), &right.name)));
+        self.connections
+            .sort_by_key(|config| config.name.to_lowercase());
+        for folder in &mut self.folders {
+            folder.sort();
+        }
+    }
+
+    pub fn connection_ids(&self) -> Vec<String> {
+        let mut ids: Vec<String> = self.connections.iter().map(|config| config.id.clone()).collect();
+        for folder in &self.folders {
+            ids.extend(folder.connection_ids());
+        }
+        ids
+    }
+
+    pub fn keys_to(&self, conn_id: &str) -> Option<Vec<String>> {
+        if self.connections.iter().any(|config| config.id == conn_id) {
+            return Some(Vec::new());
+        }
+        self.folders.iter().find_map(|folder| {
+            let mut keys = folder.keys_to(conn_id)?;
+            keys.push(folder.key.clone());
+            Some(keys)
+        })
+    }
+}
+
+pub fn folder_key(path: &[String]) -> String {
+    format!("folder/{}", path.join("/"))
 }
 
 struct SessionEntry {
@@ -97,6 +171,7 @@ pub struct AppState {
     connections: Vec<ConnectionConfig>,
     group_by: GroupBy,
     prefs: Preferences,
+    sidebar: SidebarState,
     sessions: HashMap<String, SessionEntry>,
     load_error: Option<SharedString>,
     _health: Task<()>,
@@ -143,6 +218,7 @@ impl AppState {
                 Preferences::default()
             }
         };
+        let sidebar = store.load_sidebar().unwrap_or_default();
         let health = cx.spawn(async move |this, cx| {
             loop {
                 cx.background_executor().timer(HEALTH_INTERVAL).await;
@@ -156,6 +232,7 @@ impl AppState {
             connections: data.connections,
             group_by: data.group_by,
             prefs,
+            sidebar,
             sessions: HashMap::new(),
             load_error,
             _health: health,
@@ -237,54 +314,114 @@ impl AppState {
             .collect()
     }
 
-    pub fn categories(&self) -> Vec<String> {
-        let mut categories: Vec<String> = self
-            .connections
-            .iter()
-            .filter_map(|config| config.category.clone())
-            .collect();
-        categories.sort_by_key(|category| category.to_lowercase());
-        categories.dedup();
-        categories
-    }
-
-    pub fn groups(&self) -> Vec<ConnectionGroup> {
-        let mut groups: Vec<ConnectionGroup> = Vec::new();
+    pub fn tree(&self) -> ConnectionFolder {
+        let mut root = ConnectionFolder::default();
         match self.group_by {
             GroupBy::Kind => {
                 for kind in DbKind::ALL {
-                    groups.push(ConnectionGroup {
-                        label: kind.label().to_string(),
-                        connections: self
-                            .connections
-                            .iter()
-                            .filter(|config| config.kind == kind)
-                            .cloned()
-                            .collect(),
-                    });
+                    let connections: Vec<ConnectionConfig> = self
+                        .connections
+                        .iter()
+                        .filter(|config| config.kind == kind)
+                        .cloned()
+                        .collect();
+                    if !connections.is_empty() {
+                        root.folders.push(ConnectionFolder::of_kind(kind, connections));
+                    }
+                }
+                for folder in &mut root.folders {
+                    folder.sort();
                 }
             }
             GroupBy::Category => {
-                let mut labels = self.categories();
-                labels.push(UNCATEGORIZED.to_string());
-                for label in labels {
-                    let connections = self
-                        .connections
-                        .iter()
-                        .filter(|config| config.category_label() == label)
-                        .cloned()
-                        .collect();
-                    groups.push(ConnectionGroup { label, connections });
+                for config in &self.connections {
+                    root.insert(&config.folder_path(), 0, config);
                 }
+                root.sort();
             }
         }
-        groups.retain(|group| !group.connections.is_empty());
-        for group in &mut groups {
-            group
-                .connections
-                .sort_by_key(|config| config.name.to_lowercase());
+        root
+    }
+
+    pub fn is_group_closed(&self, key: &str) -> bool {
+        self.sidebar.closed.contains(key)
+    }
+
+    pub fn set_group_closed(&mut self, key: &str, closed: bool, cx: &mut Context<Self>) {
+        let changed = if closed {
+            self.sidebar.closed.insert(key.to_string())
+        } else {
+            self.sidebar.closed.remove(key)
+        };
+        if changed {
+            self.save_sidebar(cx);
         }
-        groups
+    }
+
+    fn save_sidebar(&self, cx: &mut Context<Self>) {
+        if let Err(error) = self.store.save_sidebar(&self.sidebar) {
+            self.notice(format!("The sidebar state was not saved. {error:#}"), true, cx);
+        }
+    }
+
+    pub fn move_connection(&mut self, id: &str, path: &[String], cx: &mut Context<Self>) -> Result<()> {
+        let previous = self.connections.clone();
+        let config = self
+            .connections
+            .iter_mut()
+            .find(|config| config.id == id)
+            .ok_or_else(|| anyhow::anyhow!("The connection does not exist."))?;
+        config.category = category_of(path);
+        self.finish_folder_change(previous, cx)
+    }
+
+    pub fn rename_folder(&mut self, path: &[String], name: &str, cx: &mut Context<Self>) -> Result<()> {
+        let Some((_, parent)) = path.split_last() else {
+            anyhow::bail!("The folder does not exist.");
+        };
+        let mut renamed = parent.to_vec();
+        renamed.push(name.to_string());
+        let previous = self.connections.clone();
+        for config in &mut self.connections {
+            let current = config.folder_path();
+            if current.starts_with(path) {
+                let mut next = renamed.clone();
+                next.extend_from_slice(&current[path.len()..]);
+                config.category = category_of(&next);
+            }
+        }
+        self.finish_folder_change(previous, cx)?;
+        let (old_key, new_key) = (folder_key(path), folder_key(&renamed));
+        let moved: Vec<String> = self
+            .sidebar
+            .closed
+            .iter()
+            .filter(|key| *key == &old_key || key.starts_with(&format!("{old_key}/")))
+            .cloned()
+            .collect();
+        if !moved.is_empty() {
+            for key in moved {
+                self.sidebar.closed.remove(&key);
+                self.sidebar
+                    .closed
+                    .insert(format!("{new_key}{}", &key[old_key.len()..]));
+            }
+            self.save_sidebar(cx);
+        }
+        Ok(())
+    }
+
+    fn finish_folder_change(&mut self, previous: Vec<ConnectionConfig>, cx: &mut Context<Self>) -> Result<()> {
+        if self.connections == previous {
+            return Ok(());
+        }
+        if let Err(error) = self.persist() {
+            self.connections = previous;
+            return Err(error);
+        }
+        cx.emit(AppEvent::ConnectionsChanged);
+        cx.notify();
+        Ok(())
     }
 
     pub fn status(&self, id: &str) -> Status {
@@ -831,20 +968,31 @@ mod tests {
             .unwrap()
     }
 
-    fn group_names(app: &Entity<AppState>, cx: &mut TestAppContext) -> Vec<(String, Vec<String>)> {
+    fn add_lines(folder: &ConnectionFolder, depth: usize, lines: &mut Vec<String>) {
+        let indent = "  ".repeat(depth);
+        for child in &folder.folders {
+            lines.push(format!("{indent}{}/", child.name));
+            add_lines(child, depth + 1, lines);
+        }
+        for config in &folder.connections {
+            lines.push(format!("{indent}{}", config.name));
+        }
+    }
+
+    fn outline(app: &Entity<AppState>, cx: &mut TestAppContext) -> Vec<String> {
         app.read_with(cx, |app, _| {
-            app.groups()
-                .into_iter()
-                .map(|group| {
-                    let names = group.connections.into_iter().map(|config| config.name).collect();
-                    (group.label, names)
-                })
-                .collect()
+            let mut lines = Vec::new();
+            add_lines(&app.tree(), 0, &mut lines);
+            lines
         })
     }
 
-    fn names(values: &[&str]) -> Vec<String> {
-        values.iter().map(|value| value.to_string()).collect()
+    fn category(app: &Entity<AppState>, id: &str, cx: &mut TestAppContext) -> Option<String> {
+        app.read_with(cx, |app, _| app.connection(id).and_then(|config| config.category.clone()))
+    }
+
+    fn path(parts: &[&str]) -> Vec<String> {
+        parts.iter().map(|part| part.to_string()).collect()
     }
 
     #[gpui_kit::test]
@@ -856,26 +1004,115 @@ mod tests {
         add(&app, "analytics", "", "mongodb://localhost/analytics", cx);
 
         assert_eq!(
-            group_names(&app, cx),
-            [
-                ("MongoDB".to_string(), names(&["analytics", "orders"])),
-                ("PostgreSQL".to_string(), names(&["Billing"])),
-            ]
+            outline(&app, cx),
+            ["MongoDB/", "  analytics", "  orders", "PostgreSQL/", "  Billing"]
         );
 
         app.update(cx, |app, cx| app.set_group_by(GroupBy::Category, cx));
         assert_eq!(
-            group_names(&app, cx),
-            [
-                ("Local".to_string(), names(&["Billing"])),
-                ("Staging".to_string(), names(&["orders"])),
-                (UNCATEGORIZED.to_string(), names(&["analytics"])),
-            ]
+            outline(&app, cx),
+            ["Local/", "  Billing", "Staging/", "  orders", "analytics"]
         );
 
         let reopened = open_app(&dir, cx);
         assert_eq!(reopened.read_with(cx, |app, _| app.group_by()), GroupBy::Category);
         assert_eq!(reopened.read_with(cx, |app, _| app.connections().len()), 3);
+    }
+
+    #[gpui_kit::test]
+    fn shows_a_category_path_as_folders(cx: &mut TestAppContext) {
+        let dir = TempDir::new().unwrap();
+        let app = open_app(&dir, cx);
+        app.update(cx, |app, cx| app.set_group_by(GroupBy::Category, cx));
+        let account = add(&app, "account", " dev / enterprise ", "postgres://app@localhost/account", cx);
+        add(&app, "Keto", "dev/enterprise/core", "postgres://app@localhost/keto", cx);
+        add(&app, "lfs", "dev", "mongodb://localhost/lfs", cx);
+        add(&app, "tools", "Pt", "mongodb://localhost/tools", cx);
+        add(&app, "scratch", "", "mongodb://localhost/scratch", cx);
+
+        assert_eq!(
+            outline(&app, cx),
+            [
+                "dev/",
+                "  enterprise/",
+                "    core/",
+                "      Keto",
+                "    account",
+                "  lfs",
+                "Pt/",
+                "  tools",
+                "scratch",
+            ]
+        );
+        assert_eq!(category(&app, &account, cx).as_deref(), Some("dev/enterprise"));
+        app.read_with(cx, |app, _| {
+            let tree = app.tree();
+            assert_eq!(
+                tree.keys_to(&account),
+                Some(vec!["folder/dev/enterprise".to_string(), "folder/dev".to_string()])
+            );
+            assert_eq!(tree.folders[0].path, Some(path(&["dev"])));
+            assert_eq!(tree.folders[0].connection_ids().len(), 3);
+            assert_eq!(tree.keys_to("no-such-id"), None);
+        });
+    }
+
+    #[gpui_kit::test]
+    fn moves_a_connection_and_renames_a_folder(cx: &mut TestAppContext) {
+        let dir = TempDir::new().unwrap();
+        let app = open_app(&dir, cx);
+        app.update(cx, |app, cx| app.set_group_by(GroupBy::Category, cx));
+        let account = add(&app, "account", "dev", "postgres://app@localhost/account", cx);
+        let keto = add(&app, "keto", "dev/enterprise/core", "postgres://app@localhost/keto", cx);
+        let lfs = add(&app, "lfs", "dev/enterprises", "mongodb://localhost/lfs", cx);
+
+        app.update(cx, |app, cx| app.move_connection(&account, &path(&["dev", "enterprise"]), cx))
+            .unwrap();
+        assert_eq!(category(&app, &account, cx).as_deref(), Some("dev/enterprise"));
+
+        app.update(cx, |app, cx| {
+            app.set_group_closed("folder/dev/enterprise", true, cx);
+            app.set_group_closed("folder/dev/enterprise/core", true, cx);
+            app.set_group_closed("folder/dev/enterprises", true, cx);
+            app.rename_folder(&path(&["dev", "enterprise"]), "corp", cx)
+        })
+        .unwrap();
+        assert_eq!(category(&app, &account, cx).as_deref(), Some("dev/corp"));
+        assert_eq!(category(&app, &keto, cx).as_deref(), Some("dev/corp/core"));
+        assert_eq!(category(&app, &lfs, cx).as_deref(), Some("dev/enterprises"));
+
+        app.update(cx, |app, cx| app.move_connection(&lfs, &[], cx)).unwrap();
+        assert_eq!(category(&app, &lfs, cx), None);
+
+        let reopened = open_app(&dir, cx);
+        assert_eq!(
+            outline(&reopened, cx),
+            ["dev/", "  corp/", "    core/", "      keto", "    account", "lfs"]
+        );
+        reopened.read_with(cx, |app, _| {
+            assert!(app.is_group_closed("folder/dev/corp"));
+            assert!(app.is_group_closed("folder/dev/corp/core"));
+            assert!(app.is_group_closed("folder/dev/enterprises"));
+            assert!(!app.is_group_closed("folder/dev/enterprise"));
+            assert!(!app.is_group_closed("folder/dev"));
+        });
+    }
+
+    #[gpui_kit::test]
+    fn keeps_the_closed_groups_after_a_restart(cx: &mut TestAppContext) {
+        let dir = TempDir::new().unwrap();
+        let app = open_app(&dir, cx);
+        app.update(cx, |app, cx| {
+            app.set_group_closed("type/MongoDB", true, cx);
+            app.set_group_closed("folder/dev", true, cx);
+            app.set_group_closed("folder/dev", false, cx);
+        });
+
+        let reopened = open_app(&dir, cx);
+        reopened.read_with(cx, |app, _| {
+            assert!(app.is_group_closed("type/MongoDB"));
+            assert!(!app.is_group_closed("folder/dev"));
+        });
     }
 
     #[gpui_kit::test]

@@ -13,7 +13,7 @@ Heimlich is a minimalist macOS database client for MongoDB and PostgreSQL. It us
 ## Features
 
 - Save many connections. Start each connection from a MongoDB URI or a PostgreSQL URI.
-- See the connections in a tree. Group the tree by database type or by your category.
+- See the connections in a tree. Group the tree by database type, or put the connections in folders.
 - Expand a connection to see its databases, schemas, collections, tables, and views.
 - Click a connection to connect and to open a query tab.
 - Run SQL statements on PostgreSQL. Run filter, sort, and limit queries on MongoDB.
@@ -91,11 +91,25 @@ Expand a connection to see its content:
 
 A right-click on a connection shows more commands: Connect or Disconnect, New Query Tab, Refresh Schema, Copy Name, Edit, Duplicate, and Delete.
 
+### Folders
+
+The category of a connection is a path of folders, for example `dev/enterprise`. Group the tree by category to see the folders.
+
+- In the Category field, type a folder name, then press `/` or `Enter`. The name becomes a chip.
+- Each chip is one folder level. A category in a file uses `/` between the levels.
+- Press `Backspace` at the start of the field to remove the last chip. Click the `×` of a chip to remove that chip.
+- A right-click on a connection has **Move to Folder…**.
+- A right-click on a folder has **Rename…**. The connections and the sub-folders stay in the folder.
+- A folder exists while a connection uses it. To make a folder, move a connection into it.
+- A folder shows the number of its connections. A closed folder shows a green dot when one of its connections is open.
+- A connection with no category shows below the folders.
+- Heimlich remembers which folders and groups are closed.
+
 ### Go to a connection
 
 - Press `Cmd+K` to open a text field above the window.
 - Type a part of a name. Heimlich shows the connections that match.
-- You can also type the category or the database type, for example `staging mongo`.
+- You can also type a folder name or the database type, for example `staging mongo`.
 - Use the arrow keys to select a connection. Press `Enter` to open it.
 - Heimlich connects, selects the connection in the sidebar, and shows a query tab of the connection.
 - The list contains all saved connections. The open connections are first.
@@ -488,7 +502,7 @@ These are the default shortcuts.
 | Debug | `~/Library/Application Support/Heimlich-Dev` | `secrets.json` in the data folder |
 | Release | `~/Library/Application Support/Heimlich` | macOS Keychain |
 
-The data folder contains `connections.json` and `settings.json`. Set `HEIMLICH_DATA_DIR` to use a different data folder.
+The data folder contains `connections.json`, `settings.json`, and `sidebar.json`. The file `sidebar.json` holds the closed folders and groups. Set `HEIMLICH_DATA_DIR` to use a different data folder.
 
 ## Tests
 

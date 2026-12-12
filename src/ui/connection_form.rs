@@ -10,8 +10,11 @@ use gpui_kit::{
 };
 
 use crate::db::Session;
-use crate::model::{ConnectionConfig, ConnectionDraft, DbKind, split_uri, strip_password, with_password};
+use crate::model::{
+    ConnectionConfig, ConnectionDraft, DbKind, category_of, split_uri, strip_password, with_password,
+};
 use crate::state::{AppState, PasswordChange, run_db};
+use crate::ui::path_input::{PathInput, PathInputEvent};
 
 enum TestState {
     Idle,
@@ -24,7 +27,7 @@ pub struct ConnectionForm {
     app: Entity<AppState>,
     editing: Option<String>,
     name: Entity<InputState>,
-    category: Entity<InputState>,
+    category: Entity<PathInput>,
     uri: Entity<InputState>,
     password: Entity<InputState>,
     password_touched: bool,
@@ -50,6 +53,7 @@ impl ConnectionForm {
                 .title(title)
                 .w(px(580.))
                 .overlay_closable(false)
+                .on_ok(|_, _, _| false)
                 .child(form.clone())
                 .footer(
                     DialogFooter::new()
@@ -91,9 +95,9 @@ impl ConnectionForm {
         cx: &mut Context<Self>,
     ) -> Self {
         let name_text = config.as_ref().map(|config| config.name.clone()).unwrap_or_default();
-        let category_text = config
+        let folder_path = config
             .as_ref()
-            .and_then(|config| config.category.clone())
+            .map(|config| config.folder_path())
             .unwrap_or_default();
         let uri_text = config.as_ref().map(|config| config.uri.clone()).unwrap_or_default();
         let password_placeholder = if config.is_some() {
@@ -107,11 +111,7 @@ impl ConnectionForm {
                 .placeholder("Optional. The default is the host name.")
                 .default_value(name_text)
         });
-        let category = cx.new(|cx| {
-            InputState::new(window, cx)
-                .placeholder("Optional. For example: Staging")
-                .default_value(category_text)
-        });
+        let category = cx.new(|cx| PathInput::new(folder_path, window, cx));
         let uri = cx.new(|cx| {
             InputState::new(window, cx)
                 .placeholder("mongodb://… or postgres://…")
@@ -127,7 +127,7 @@ impl ConnectionForm {
             cx.subscribe_in(&uri, window, Self::on_uri_event),
             cx.subscribe_in(&password, window, Self::on_password_event),
             cx.subscribe_in(&name, window, Self::on_plain_event),
-            cx.subscribe_in(&category, window, Self::on_plain_event),
+            cx.subscribe_in(&category, window, Self::on_category_event),
         ];
 
         Self {
@@ -158,6 +158,18 @@ impl ConnectionForm {
         cx: &mut Context<Self>,
     ) {
         if let InputEvent::PressEnter { .. } = event {
+            self.submit(window, cx);
+        }
+    }
+
+    fn on_category_event(
+        &mut self,
+        _: &Entity<PathInput>,
+        event: &PathInputEvent,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if let PathInputEvent::Submit = event {
             self.submit(window, cx);
         }
     }
@@ -209,10 +221,10 @@ impl ConnectionForm {
     }
 
     fn draft(&self, cx: &App) -> Result<ConnectionDraft, String> {
-        let category = self.category.read(cx).value();
+        let category = category_of(&self.category.read(cx).path(cx));
         ConnectionDraft::parse(
             &self.name.read(cx).value(),
-            Some(category.as_ref()),
+            category.as_deref(),
             &self.uri.read(cx).value(),
         )
     }
@@ -357,7 +369,12 @@ impl Render for ConnectionForm {
                             .child(Input::new(&self.password).mask_toggle()),
                     )
                     .child(Field::new().label("Name").child(Input::new(&self.name)))
-                    .child(Field::new().label("Category").child(Input::new(&self.category))),
+                    .child(
+                        Field::new()
+                            .label("Category")
+                            .description("Optional. Each part is one folder level in the sidebar.")
+                            .child(self.category.clone()),
+                    ),
             )
             .children(feedback)
     }
