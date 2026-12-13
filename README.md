@@ -27,6 +27,7 @@ Heimlich is a minimalist macOS database client for MongoDB and PostgreSQL. It us
 - Go to a connection by its name with `Cmd+K`.
 - Go to a collection or a table by its name with `Cmd+P`.
 - See the statistics, the indexes, and the validation rules of a MongoDB collection. Create, change, hide, and drop an index.
+- See the columns, the indexes, the constraints, and the sizes of a PostgreSQL table.
 - Continue to work after a connection loss. Heimlich reconnects automatically.
 - Use keyboard shortcuts for the common actions. Change each shortcut on the settings page.
 - Import and export the connection list.
@@ -307,6 +308,31 @@ The save operation sends one `UPDATE` statement:
 - Click a table or a view in the tree to see its first 200 rows.
 - A result shows a maximum of 5,000 rows. All values show as text.
 
+#### Table information
+
+Press `Cmd+I` to open the information tab of a table or a view. The information button at the right end of the query bar does the same. A right-click on a table or a view in the tree shows the same command.
+
+Heimlich finds the table in this sequence:
+
+1. The selected text of the SQL editor.
+2. The statement at the cursor of the SQL editor. If that statement has no table, Heimlich uses the nearest statement with a table.
+3. The table that is selected in the tree.
+
+The tab shows this information:
+
+- The estimated row count, the table size, the index size, the total size, the column count, and the index count.
+- The type, the properties, the default value, and the comment of each column.
+- The keys, the properties, the size, and the number of scans of each index.
+- The definition of each primary key, unique, foreign key, check, and exclusion constraint.
+- "Referenced by": the foreign keys of other tables that refer to the table.
+- The definition of a view or a materialized view.
+
+"Open Rows" shows the first 200 rows of the table.
+
+- The row count is an estimate from the last `ANALYZE` or `VACUUM` operation. A table with no estimate shows "—".
+- When a statement has two or more tables, Heimlich uses the first table.
+- The tab is read-only. Use SQL statements to change a table or an index.
+
 ### MongoDB
 
 A MongoDB tab starts in the free text mode. Click a collection in the tree to open it.
@@ -474,7 +500,7 @@ These are the default shortcuts.
 | `Shift+↓` | Extend the selection down |
 | `Enter` or `Cmd+E` | Edit the selected document or row |
 | `Cmd+S` | Save the changes of the document or row |
-| `Cmd+I` | Show the collection information |
+| `Cmd+I` | Show the collection or table information |
 | `Cmd+R` | Refresh the schema |
 | `Cmd+Shift+D` | Disconnect |
 | `Ctrl+Space` | Show suggestions in the MongoDB editor |
@@ -523,7 +549,7 @@ cargo test
 Use servers that contain no important data:
 
 - The MongoDB tests write to the databases `heimlich_test_driver`, `heimlich_test_pipeline`, `heimlich_test_edit`, and `heimlich_test_shell`.
-- The PostgreSQL tests create and drop the schemas `heimlich_test` and `heimlich_test_edit`.
+- The PostgreSQL tests create and drop the schemas `heimlich_test`, `heimlich_test_edit`, and `heimlich_test_info`.
 - One PostgreSQL test terminates its own server connections.
 
 The other PostgreSQL tests use a protocol stub, `tests/support/fake_postgres.rs`. The stub needs no server.

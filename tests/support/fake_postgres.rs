@@ -18,6 +18,135 @@ const CATALOG: [(&str, Option<&str>, Option<&str>); 4] = [
     ("reporting", None, None),
 ];
 
+const ORDERS_OID: &str = "16401";
+const CUSTOMERS_OID: &str = "16402";
+const ORDER_TOTALS_OID: &str = "16403";
+const ORDER_TOTALS_DEFINITION: &str = " SELECT status,\n    sum(total) AS total\n   FROM orders\n  GROUP BY status;";
+
+type Row = &'static [Option<&'static str>];
+
+fn rows(buffer: &mut Vec<u8>, columns: &[&str], rows: &[Row]) {
+    row_description(buffer, columns);
+    for row in rows {
+        data_row(buffer, row);
+    }
+    complete(buffer, &format!("SELECT {}", rows.len()));
+}
+
+fn relation(buffer: &mut Vec<u8>, statement: &str) {
+    let named = |name: &str| statement.contains(&format!("'{name}'")) || statement.contains(&format!("\"{name}\"")); 
+    let found: &[Row] = if named("orders") {
+        &[&[
+            Some(ORDERS_OID),
+            Some("public"),
+            Some("orders"),
+            Some("r"),
+            Some("25"),
+            Some("16384"),
+            Some("49152"),
+            Some("65536"),
+            Some("The orders of the shop"),
+            None,
+            Some("160000"),
+        ]]
+    } else if named("customers") {
+        &[&[
+            Some(CUSTOMERS_OID),
+            Some("public"),
+            Some("customers"),
+            Some("r"),
+            Some("-1"),
+            Some("8192"),
+            Some("16384"),
+            Some("24576"),
+            None,
+            None,
+            Some("160000"),
+        ]]
+    } else if named("order_totals") {
+        &[&[
+            Some(ORDER_TOTALS_OID),
+            Some("public"),
+            Some("order_totals"),
+            Some("v"),
+            Some("-1"),
+            Some("0"),
+            Some("0"),
+            Some("0"),
+            None,
+            Some(ORDER_TOTALS_DEFINITION),
+            Some("160000"),
+        ]]
+    } else {
+        &[]
+    };
+    rows(buffer, &["oid", "nspname", "relname", "relkind", "reltuples", "table", "indexes", "total", "comment", "definition", "version"], found);
+}
+
+fn table_columns(buffer: &mut Vec<u8>, statement: &str) {
+    let found: &[Row] = if statement.contains(ORDERS_OID) {
+        &[
+            &[Some("id"), Some("integer"), Some("t"), None, Some("t"), Some("f"), Some("t"), None],
+            &[Some("order_no"), Some("text"), Some("t"), None, Some("f"), Some("f"), Some("f"), None],
+            &[Some("status"), Some("text"), Some("t"), Some("'OPEN'::text"), Some("f"), Some("f"), Some("f"), None],
+            &[Some("total"), Some("numeric(12,2)"), Some("f"), None, Some("f"), Some("f"), Some("f"), None],
+            &[Some("total_cents"), Some("bigint"), Some("f"), Some("((total * (100)::numeric))::bigint"), Some("f"), Some("t"), Some("f"), None],
+            &[Some("note"), Some("text"), Some("f"), None, Some("f"), Some("f"), Some("f"), Some("A free text note")],
+        ]
+    } else if statement.contains(ORDER_TOTALS_OID) {
+        &[
+            &[Some("status"), Some("text"), Some("f"), None, Some("f"), Some("f"), Some("f"), None],
+            &[Some("total"), Some("numeric"), Some("f"), None, Some("f"), Some("f"), Some("f"), None],
+        ]
+    } else {
+        &[
+            &[Some("id"), Some("integer"), Some("t"), None, Some("f"), Some("f"), Some("t"), None],
+            &[Some("name"), Some("text"), Some("t"), None, Some("f"), Some("f"), Some("f"), None],
+        ]
+    };
+    rows(buffer, &["attname", "type", "notnull", "default", "identity", "generated", "primary", "comment"], found);
+}
+
+fn table_indexes(buffer: &mut Vec<u8>, statement: &str) {
+    let found: &[Row] = if statement.contains(ORDERS_OID) {
+        &[
+            &[Some("orders_pkey"), Some("btree"), Some("t"), Some("t"), Some("t"), Some("f"), Some("CREATE UNIQUE INDEX orders_pkey ON public.orders USING btree (id)"), Some("16384"), Some("1240")],
+            &[Some("orders_open"), Some("hash"), Some("f"), Some("f"), Some("t"), Some("t"), Some("CREATE INDEX orders_open ON public.orders USING hash (status) WHERE (status = 'OPEN'::text)"), Some("32768"), Some("0")],
+            &[Some("orders_order_no_key"), Some("btree"), Some("f"), Some("t"), Some("t"), Some("f"), Some("CREATE UNIQUE INDEX orders_order_no_key ON public.orders USING btree (order_no)"), Some("16384"), Some("37")],
+        ]
+    } else if statement.contains(CUSTOMERS_OID) {
+        &[&[Some("customers_pkey"), Some("btree"), Some("t"), Some("t"), Some("t"), Some("f"), Some("CREATE UNIQUE INDEX customers_pkey ON public.customers USING btree (id)"), Some("16384"), Some("12")]]
+    } else {
+        &[]
+    };
+    rows(buffer, &["relname", "amname", "primary", "unique", "valid", "partial", "definition", "size", "scans"], found);
+}
+
+fn table_constraints(buffer: &mut Vec<u8>, statement: &str) {
+    let found: &[Row] = if statement.contains(ORDERS_OID) {
+        &[
+            &[Some("orders_pkey"), Some("PRIMARY KEY (id)")],
+            &[Some("orders_order_no_key"), Some("UNIQUE (order_no)")],
+            &[Some("orders_customer_id_fkey"), Some("FOREIGN KEY (customer_id) REFERENCES customers(id) ON DELETE CASCADE")],
+            &[Some("orders_total_check"), Some("CHECK (total >= 0::numeric)")],
+        ]
+    } else if statement.contains(CUSTOMERS_OID) {
+        &[&[Some("customers_pkey"), Some("PRIMARY KEY (id)")]]
+    } else {
+        &[]
+    };
+    rows(buffer, &["conname", "definition"], found);
+}
+
+fn table_references(buffer: &mut Vec<u8>, statement: &str) {
+    let found: &[Row] = if statement.contains(CUSTOMERS_OID) {
+        &[&[Some("orders_customer_id_fkey"), Some("orders"), Some("FOREIGN KEY (customer_id) REFERENCES customers(id) ON DELETE CASCADE")]]
+    } else {
+        &[]
+    };
+    rows(buffer, &["conname", "table", "definition"], found);
+}
+
 enum Reply {
     Send(Vec<u8>),
     SendThenClose(Vec<u8>),
@@ -132,6 +261,16 @@ async fn respond(sql: &str, cancel: &Notify) -> Reply {
                     complete(&mut buffer, "SELECT 1");
                 }
             }
+        } else if lower.contains("pg_total_relation_size") {
+            relation(&mut buffer, &lower);
+        } else if lower.contains("pg_attrdef") {
+            table_columns(&mut buffer, &lower);
+        } else if lower.contains("pg_get_indexdef") {
+            table_indexes(&mut buffer, &lower);
+        } else if lower.contains("confrelid") {
+            table_references(&mut buffer, &lower);
+        } else if lower.contains("pg_get_constraintdef") {
+            table_constraints(&mut buffer, &lower);
         } else if lower.contains("pg_namespace") {
             row_description(&mut buffer, &["nspname", "relname", "relkind"]);
             for (schema, name, kind) in CATALOG {

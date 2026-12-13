@@ -5,7 +5,7 @@ use futures::{TryStreamExt as _, pin_mut};
 use native_tls::TlsConnector;
 use postgres_native_tls::MakeTlsConnector;
 use tokio_postgres::config::SslMode;
-use tokio_postgres::{Client, Config, SimpleQueryMessage};
+use tokio_postgres::{Client, Config, SimpleQueryMessage, SimpleQueryRow};
 
 use super::edit::sql_literal;
 use super::{DbError, DbObject, Namespace, ObjectKind, QueryOutput};
@@ -19,10 +19,232 @@ const CATALOG_QUERY: &str = "SELECT n.nspname, c.relname, c.relkind \
       AND n.nspname !~ '^pg_(toast|temp)' \
     ORDER BY n.nspname, c.relname";
 
+const RELATION_KINDS: &str = "('r', 'p', 'f', 'v', 'm')";
+
 pub struct PgSession {
     metadata: Client,
     user: Client,
     tls: MakeTlsConnector,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum RelationKind {
+    #[default]
+    Table,
+    Partitioned,
+    Foreign,
+    View,
+    Materialized,
+}
+
+impl RelationKind {
+    fn from_code(code: &str) -> Option<Self> {
+        match code {
+            "r" => Some(Self::Table),
+            "p" => Some(Self::Partitioned),
+            "f" => Some(Self::Foreign),
+            "v" => Some(Self::View),
+            "m" => Some(Self::Materialized),
+            _ => None,
+        }
+    }
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Table => "table",
+            Self::Partitioned => "partitioned table",
+            Self::Foreign => "foreign table",
+            Self::View => "view",
+            Self::Materialized => "materialized view",
+        }
+    }
+
+    pub fn has_storage(self) -> bool {
+        matches!(self, Self::Table | Self::Materialized)
+    }
+
+    pub fn has_indexes(self) -> bool {
+        matches!(self, Self::Table | Self::Partitioned | Self::Materialized)
+    }
+
+    pub fn has_constraints(self) -> bool {
+        matches!(self, Self::Table | Self::Partitioned | Self::Foreign)
+    }
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct TableColumn {
+    pub name: String,
+    pub data_type: String,
+    pub not_null: bool,
+    pub default: Option<String>,
+    pub identity: bool,
+    pub generated: bool,
+    pub primary_key: bool,
+    pub comment: Option<String>,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct TableIndex {
+    pub name: String,
+    pub method: String,
+    pub primary: bool,
+    pub unique: bool,
+    pub valid: bool,
+    pub partial: bool,
+    pub definition: String,
+    pub size: Option<i64>,
+    pub scans: Option<i64>,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct TableConstraint {
+    pub name: String,
+    pub definition: String,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct TableReference {
+    pub name: String,
+    pub table: String,
+    pub definition: String,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct TableDetails {
+    pub schema: String,
+    pub name: String,
+    pub kind: RelationKind,
+    pub comment: Option<String>,
+    pub rows: Option<i64>,
+    pub table_size: Option<i64>,
+    pub index_size: Option<i64>,
+    pub total_size: Option<i64>,
+    pub definition: Option<String>,
+    pub columns: Vec<TableColumn>,
+    pub indexes: Vec<TableIndex>,
+    pub constraints: Vec<TableConstraint>,
+    pub references: Vec<TableReference>,
+}
+
+pub fn column_properties(column: &TableColumn) -> Vec<&'static str> {
+    let flags = [
+        (column.primary_key, "primary key"),
+        (column.not_null, "not null"),
+        (column.identity, "identity"),
+        (column.generated, "generated"),
+    ];
+    flags
+        .into_iter()
+        .filter_map(|(enabled, label)| enabled.then_some(label))
+        .collect()
+}
+
+pub fn table_index_properties(index: &TableIndex) -> Vec<String> {
+    let mut properties = Vec::new();
+    if index.primary {
+        properties.push("primary key".to_string());
+    } else if index.unique {
+        properties.push("unique".to_string());
+    }
+    if index.method != "btree" && !index.method.is_empty() {
+        properties.push(index.method.clone());
+    }
+    if index.partial {
+        properties.push("partial".to_string());
+    }
+    if !index.valid {
+        properties.push("invalid".to_string());
+    }
+    properties
+}
+
+pub fn index_keys(definition: &str) -> &str {
+    definition
+        .split_once(" USING ")
+        .and_then(|(_, rest)| rest.split_once(' '))
+        .map_or(definition, |(_, keys)| keys)
+}
+
+fn relation_sql(schema: Option<&str>, name: &str) -> String {
+    let filter = match schema {
+        Some(schema) => format!("n.nspname = {} AND c.relname = {}", sql_literal(schema), sql_literal(name)),
+        None => format!("c.oid = pg_catalog.to_regclass({})", sql_literal(&quote_identifier(name))),
+    };
+    format!(
+        "SELECT c.oid, n.nspname, c.relname, c.relkind, c.reltuples::bigint, \
+           pg_catalog.pg_table_size(c.oid), pg_catalog.pg_indexes_size(c.oid), \
+           pg_catalog.pg_total_relation_size(c.oid), \
+           pg_catalog.obj_description(c.oid, 'pg_class'), \
+           CASE WHEN c.relkind IN ('v', 'm') THEN pg_catalog.pg_get_viewdef(c.oid, true) END, \
+           pg_catalog.current_setting('server_version_num') \
+         FROM pg_catalog.pg_class c \
+         JOIN pg_catalog.pg_namespace n ON n.oid = c.relnamespace \
+         WHERE {filter} AND c.relkind IN {RELATION_KINDS}"
+    )
+}
+
+fn details_sql(oid: u32, version: i64) -> String {
+    let identity = if version >= 100_000 { "a.attidentity <> ''" } else { "false" };
+    let generated = if version >= 120_000 { "a.attgenerated <> ''" } else { "false" };
+    let own_reference = if version >= 110_000 { " AND con.conparentid = 0" } else { "" };
+    format!(
+        "SELECT a.attname, pg_catalog.format_type(a.atttypid, a.atttypmod), a.attnotnull, \
+           pg_catalog.pg_get_expr(d.adbin, d.adrelid), {identity}, {generated}, \
+           EXISTS (SELECT 1 FROM pg_catalog.pg_index i \
+                   WHERE i.indrelid = a.attrelid AND i.indisprimary AND a.attnum = ANY (i.indkey)), \
+           pg_catalog.col_description(a.attrelid, a.attnum) \
+         FROM pg_catalog.pg_attribute a \
+         LEFT JOIN pg_catalog.pg_attrdef d ON d.adrelid = a.attrelid AND d.adnum = a.attnum \
+         WHERE a.attrelid = {oid} AND a.attnum > 0 AND NOT a.attisdropped \
+         ORDER BY a.attnum; \
+         SELECT ic.relname, am.amname, i.indisprimary, i.indisunique, i.indisvalid, \
+           i.indpred IS NOT NULL, pg_catalog.pg_get_indexdef(i.indexrelid), \
+           pg_catalog.pg_relation_size(i.indexrelid), pg_catalog.pg_stat_get_numscans(i.indexrelid) \
+         FROM pg_catalog.pg_index i \
+         JOIN pg_catalog.pg_class ic ON ic.oid = i.indexrelid \
+         JOIN pg_catalog.pg_am am ON am.oid = ic.relam \
+         WHERE i.indrelid = {oid} \
+         ORDER BY i.indisprimary DESC, ic.relname; \
+         SELECT con.conname, pg_catalog.pg_get_constraintdef(con.oid, true) \
+         FROM pg_catalog.pg_constraint con \
+         WHERE con.conrelid = {oid} AND con.contype <> 'n' \
+         ORDER BY pg_catalog.strpos('pufcxt', con.contype::text), con.conname; \
+         SELECT con.conname, con.conrelid::pg_catalog.regclass::text, \
+           pg_catalog.pg_get_constraintdef(con.oid, true) \
+         FROM pg_catalog.pg_constraint con \
+         WHERE con.confrelid = {oid} AND con.contype = 'f'{own_reference} \
+         ORDER BY 2, 1"
+    )
+}
+
+fn result_sets(messages: Vec<SimpleQueryMessage>) -> Vec<Vec<SimpleQueryRow>> {
+    let mut sets = Vec::new();
+    let mut current = Vec::new();
+    for message in messages {
+        match message {
+            SimpleQueryMessage::Row(row) => current.push(row),
+            SimpleQueryMessage::CommandComplete(_) => sets.push(std::mem::take(&mut current)),
+            _ => {}
+        }
+    }
+    sets
+}
+
+fn cell(row: &SimpleQueryRow, index: usize) -> Option<String> {
+    row.try_get(index).ok().flatten().map(str::to_string)
+}
+
+fn required(row: &SimpleQueryRow, index: usize) -> String {
+    cell(row, index).unwrap_or_default()
+}
+
+fn flag(row: &SimpleQueryRow, index: usize) -> bool {
+    row.try_get(index).ok().flatten() == Some("t")
+}
+
+fn number(row: &SimpleQueryRow, index: usize) -> Option<i64> {
+    row.try_get(index).ok().flatten()?.parse().ok()
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -227,6 +449,91 @@ impl PgSession {
             .collect())
     }
 
+    pub async fn table_details(&self, schema: Option<&str>, name: &str) -> Result<TableDetails, DbError> {
+        let messages = self
+            .metadata
+            .simple_query(&relation_sql(schema, name))
+            .await
+            .map_err(to_error)?;
+        let relation = result_sets(messages).into_iter().flatten().next();
+        let found = relation.and_then(|row| {
+            let oid = cell(&row, 0)?.parse::<u32>().ok()?;
+            let kind = RelationKind::from_code(&cell(&row, 3)?)?;
+            Some((row, oid, kind))
+        });
+        let Some((row, oid, kind)) = found else {
+            let label = match schema {
+                Some(schema) => format!("{schema}.{name}"),
+                None => name.to_string(),
+            };
+            return Err(DbError::new(format!("PostgreSQL found no table and no view with the name {label}.")));
+        };
+        let size = |index: usize| number(&row, index).filter(|_| kind.has_storage());
+        let mut details = TableDetails {
+            schema: required(&row, 1),
+            name: required(&row, 2),
+            kind,
+            comment: cell(&row, 8),
+            rows: number(&row, 4).filter(|rows| *rows >= 0 && kind != RelationKind::View),
+            table_size: size(5),
+            index_size: size(6),
+            total_size: size(7),
+            definition: cell(&row, 9),
+            ..TableDetails::default()
+        };
+        let version = number(&row, 10).unwrap_or(0);
+        let messages = self
+            .metadata
+            .simple_query(&details_sql(oid, version))
+            .await
+            .map_err(to_error)?;
+        let mut sets = result_sets(messages).into_iter();
+        let mut next = || sets.next().unwrap_or_default();
+        details.columns = next()
+            .iter()
+            .map(|row| TableColumn {
+                name: required(row, 0),
+                data_type: required(row, 1),
+                not_null: flag(row, 2),
+                default: cell(row, 3),
+                identity: flag(row, 4),
+                generated: flag(row, 5),
+                primary_key: flag(row, 6),
+                comment: cell(row, 7),
+            })
+            .collect();
+        details.indexes = next()
+            .iter()
+            .map(|row| TableIndex {
+                name: required(row, 0),
+                method: required(row, 1),
+                primary: flag(row, 2),
+                unique: flag(row, 3),
+                valid: flag(row, 4),
+                partial: flag(row, 5),
+                definition: required(row, 6),
+                size: number(row, 7),
+                scans: number(row, 8),
+            })
+            .collect();
+        details.constraints = next()
+            .iter()
+            .map(|row| TableConstraint {
+                name: required(row, 0),
+                definition: required(row, 1),
+            })
+            .collect();
+        details.references = next()
+            .iter()
+            .map(|row| TableReference {
+                name: required(row, 0),
+                table: required(row, 1),
+                definition: required(row, 2),
+            })
+            .collect();
+        Ok(details)
+    }
+
     pub async fn update_row(&self, sql: &str) -> Result<Option<Vec<Option<String>>>, DbError> {
         let messages = self.user.simple_query(sql).await.map_err(to_error)?;
         Ok(messages.into_iter().find_map(|message| match message {
@@ -376,6 +683,66 @@ mod tests {
             browse_sql("public", "Order Items", 200),
             "SELECT * FROM \"public\".\"Order Items\" LIMIT 200;"
         );
+    }
+
+    #[test]
+    fn lists_the_properties_of_a_column_and_of_an_index() {
+        let column = TableColumn {
+            name: "id".to_string(),
+            not_null: true,
+            identity: true,
+            primary_key: true,
+            ..TableColumn::default()
+        };
+        assert_eq!(column_properties(&column), ["primary key", "not null", "identity"]);
+        assert!(column_properties(&TableColumn::default()).is_empty());
+        let generated = TableColumn {
+            generated: true,
+            ..TableColumn::default()
+        };
+        assert_eq!(column_properties(&generated), ["generated"]);
+
+        let index = |method: &str, primary, unique, valid, partial| TableIndex {
+            method: method.to_string(),
+            primary,
+            unique,
+            valid,
+            partial,
+            ..TableIndex::default()
+        };
+        assert_eq!(table_index_properties(&index("btree", true, true, true, false)), ["primary key"]);
+        assert_eq!(table_index_properties(&index("btree", false, true, true, true)), ["unique", "partial"]);
+        assert_eq!(table_index_properties(&index("gin", false, false, false, false)), ["gin", "invalid"]);
+        assert!(table_index_properties(&index("btree", false, false, true, false)).is_empty());
+    }
+
+    #[test]
+    fn shows_the_keys_of_an_index_definition() {
+        assert_eq!(
+            index_keys("CREATE UNIQUE INDEX orders_pkey ON public.orders USING btree (id)"),
+            "(id)"
+        );
+        assert_eq!(
+            index_keys("CREATE INDEX open_orders ON shop.orders USING btree (customer_id, created_at DESC) INCLUDE (total) WHERE (status = 'OPEN'::text)"),
+            "(customer_id, created_at DESC) INCLUDE (total) WHERE (status = 'OPEN'::text)"
+        );
+        assert_eq!(index_keys("something else"), "something else");
+    }
+
+    #[test]
+    fn builds_the_table_information_statements() {
+        let by_name = relation_sql(Some("shop"), "it's");
+        assert!(by_name.contains("n.nspname = 'shop' AND c.relname = 'it''s'"), "{by_name}");
+        let by_path = relation_sql(None, "Order Items");
+        assert!(by_path.contains("c.oid = pg_catalog.to_regclass('\"Order Items\"')"), "{by_path}");
+
+        let current = details_sql(16_401, 180_000);
+        assert_eq!(current.matches("= 16401").count(), 4);
+        assert!(current.contains("a.attidentity <> ''") && current.contains("a.attgenerated <> ''"));
+        assert!(current.contains("con.conparentid = 0"));
+        assert_eq!(current.matches(';').count(), 3);
+        let old = details_sql(1, 90_600);
+        assert!(!old.contains("attidentity") && !old.contains("attgenerated") && !old.contains("conparentid"));
     }
 
     #[test]

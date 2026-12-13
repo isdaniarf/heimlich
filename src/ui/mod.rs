@@ -11,6 +11,7 @@ pub mod quick_open;
 pub mod result_table;
 pub mod settings_tab;
 pub mod sidebar;
+pub mod table_tab;
 pub mod workspace;
 
 use gpui_kit::component::ActiveTheme as _;

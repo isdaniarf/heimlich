@@ -29,6 +29,7 @@ use crate::actions::{
     ShowCollectionInfo, ShowShortcuts, ToggleGrouping, ToggleQueryMode, ToggleResultView,
     ToggleSidebar, first_keys, key_hint, parse_keys, sections,
 };
+use crate::db::sql_scan::only_schema_of;
 use crate::model::{DbKind, GroupBy};
 use crate::prefs::ThemeChoice;
 use crate::state::{AppEvent, AppState, Status};
@@ -37,16 +38,18 @@ use crate::ui::collection_tab::{CollectionTab, CollectionTabEvent};
 use crate::ui::connection_form::ConnectionForm;
 use crate::ui::connection_picker::ConnectionPicker;
 use crate::ui::folder_dialog::{MoveToFolder, RenameFolder};
-use crate::ui::query_tab::{QueryTab, QueryTabEvent, TabTarget};
+use crate::ui::query_tab::{InfoTarget, QueryTab, QueryTabEvent, TabTarget};
 use crate::ui::quick_open::{QuickOpen, Target};
 use crate::ui::settings_tab::SettingsTab;
 use crate::ui::sidebar::{Sidebar, SidebarEvent};
+use crate::ui::table_tab::{TableTab, TableTabEvent};
 
 const EXPORT_FILE_NAME: &str = "heimlich-connections.json";
 
 enum TabView {
     Query(Entity<QueryTab>),
     Collection(Entity<CollectionTab>),
+    Table(Entity<TableTab>),
     Settings(Entity<SettingsTab>),
 }
 
@@ -55,6 +58,7 @@ impl TabView {
         match self {
             TabView::Query(tab) => Some(tab.read(cx).conn_id().to_string()),
             TabView::Collection(tab) => Some(tab.read(cx).conn_id().to_string()),
+            TabView::Table(tab) => Some(tab.read(cx).conn_id().to_string()),
             TabView::Settings(_) => None,
         }
     }
@@ -70,6 +74,7 @@ impl TabView {
         match self {
             TabView::Query(tab) => tab.read(cx).title(),
             TabView::Collection(tab) => tab.read(cx).title(),
+            TabView::Table(tab) => tab.read(cx).title(),
             TabView::Settings(tab) => tab.read(cx).title(),
         }
     }
@@ -78,6 +83,7 @@ impl TabView {
         match self {
             TabView::Query(tab) => tab.clone().into(),
             TabView::Collection(tab) => tab.clone().into(),
+            TabView::Table(tab) => tab.clone().into(),
             TabView::Settings(tab) => tab.clone().into(),
         }
     }
@@ -86,6 +92,7 @@ impl TabView {
         match self {
             TabView::Query(tab) => tab.update(cx, |tab, cx| tab.focus_input(window, cx)),
             TabView::Collection(tab) => tab.focus_handle(cx).focus(window, cx),
+            TabView::Table(tab) => tab.focus_handle(cx).focus(window, cx),
             TabView::Settings(tab) => tab.focus_handle(cx).focus(window, cx),
         }
     }
@@ -319,12 +326,83 @@ impl Workspace {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let QueryTabEvent::CollectionInfo {
-            database,
-            collection,
-        } = event;
+        let QueryTabEvent::Info(target) = event;
         let conn_id = tab.read(cx).conn_id().to_string();
-        self.open_collection_info(&conn_id, database, collection, window, cx);
+        self.open_info(&conn_id, target, window, cx);
+    }
+
+    fn open_info(&mut self, conn_id: &str, target: &InfoTarget, window: &mut Window, cx: &mut Context<Self>) {
+        match target {
+            InfoTarget::Collection {
+                database,
+                collection,
+            } => self.open_collection_info(conn_id, database, collection, window, cx),
+            InfoTarget::Table { schema, name } => {
+                self.open_table_info(conn_id, schema.clone(), name, window, cx)
+            }
+        }
+    }
+
+    fn open_object_info(
+        &mut self,
+        conn_id: &str,
+        namespace: &str,
+        name: &str,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        match self.app.read(cx).connection(conn_id).map(|config| config.kind) {
+            Some(DbKind::Mongodb) => self.open_collection_info(conn_id, namespace, name, window, cx),
+            Some(DbKind::Postgres) => {
+                self.open_table_info(conn_id, Some(namespace.to_string()), name, window, cx)
+            }
+            None => {}
+        }
+    }
+
+    fn open_table_info(
+        &mut self,
+        conn_id: &str,
+        schema: Option<String>,
+        name: &str,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let schema = schema.or_else(|| only_schema_of(self.app.read(cx).namespaces(conn_id), name));
+        let existing = self.tabs.iter().position(|tab| match &tab.view {
+            TabView::Table(tab) => {
+                let tab = tab.read(cx);
+                tab.conn_id() == conn_id && tab.shows(schema.as_deref(), name)
+            }
+            _ => false,
+        });
+        if let Some(index) = existing {
+            self.activate(index, window, cx);
+            return;
+        }
+        let app = self.app.clone();
+        let (conn_id, name) = (conn_id.to_string(), name.to_string());
+        let view = cx.new(|cx| TableTab::new(app, conn_id, schema, name, window, cx));
+        let subscriptions = vec![cx.subscribe_in(&view, window, Self::on_table_tab_event)];
+        self.push_tab(TabView::Table(view), subscriptions, window, cx);
+    }
+
+    fn on_table_tab_event(
+        &mut self,
+        tab: &Entity<TableTab>,
+        event: &TableTabEvent,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let TableTabEvent::OpenRows = event;
+        let target = {
+            let tab = tab.read(cx);
+            tab.target()
+                .map(|(schema, name)| (tab.conn_id().to_string(), schema.to_string(), name.to_string()))
+        };
+        if let Some((conn_id, schema, name)) = target {
+            self.open_object(&conn_id, &schema, &name, window, cx);
+        }
     }
 
     fn open_collection_info(
@@ -335,16 +413,6 @@ impl Workspace {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let kind = self.app.read(cx).connection(conn_id).map(|config| config.kind);
-        if kind != Some(DbKind::Mongodb) {
-            self.notify_user(
-                "The collection information is available for MongoDB only.",
-                true,
-                window,
-                cx,
-            );
-            return;
-        }
         let existing = self.tabs.iter().position(|tab| match &tab.view {
             TabView::Collection(tab) => {
                 let tab = tab.read(cx);
@@ -392,7 +460,7 @@ impl Workspace {
         match &tab.view {
             TabView::Query(tab) => tab.update(cx, |tab, cx| tab.cancel(cx)),
             TabView::Settings(tab) => tab.update(cx, |tab, cx| tab.stop_recording(cx)),
-            TabView::Collection(_) => {}
+            TabView::Collection(_) | TabView::Table(_) => {}
         }
         if self.active > index || self.active >= self.tabs.len() {
             self.active = self.active.saturating_sub(1);
@@ -479,11 +547,11 @@ impl Workspace {
                 namespace,
                 name,
             } => self.open_object(conn_id, namespace, name, window, cx),
-            SidebarEvent::CollectionInfo {
+            SidebarEvent::ObjectInfo {
                 conn_id,
                 namespace,
                 name,
-            } => self.open_collection_info(conn_id, namespace, name, window, cx),
+            } => self.open_object_info(conn_id, namespace, name, window, cx),
             SidebarEvent::Edit(conn_id) => {
                 ConnectionForm::open(self.app.clone(), Some(conn_id.clone()), window, cx)
             }
@@ -709,20 +777,23 @@ impl Workspace {
         cx: &mut Context<Self>,
     ) {
         let from_tab = match self.tabs.get(self.active).map(|tab| &tab.view) {
-            Some(TabView::Collection(_)) => return,
+            Some(TabView::Collection(_) | TabView::Table(_)) => return,
             Some(TabView::Query(tab)) => {
                 let tab = tab.read(cx);
-                tab.collection_target(cx)
-                    .map(|(database, collection)| (tab.conn_id().to_string(), database, collection))
+                tab.info_target(cx)
+                    .map(|target| (tab.conn_id().to_string(), target))
             }
             _ => None,
         };
-        let target = from_tab.or_else(|| self.sidebar.read(cx).selected_object(cx));
-        match target {
-            Some((conn_id, database, collection)) => {
-                self.open_collection_info(&conn_id, &database, &collection, window, cx)
+        if let Some((conn_id, target)) = from_tab {
+            self.open_info(&conn_id, &target, window, cx);
+            return;
+        }
+        match self.sidebar.read(cx).selected_object(cx) {
+            Some((conn_id, namespace, name)) => {
+                self.open_object_info(&conn_id, &namespace, &name, window, cx)
             }
-            None => self.notify_user("Select a MongoDB collection first.", true, window, cx),
+            None => self.notify_user("Select a collection or a table first.", true, window, cx),
         }
     }
 

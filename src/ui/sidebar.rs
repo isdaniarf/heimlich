@@ -33,7 +33,7 @@ pub enum SidebarEvent {
         namespace: String,
         name: String,
     },
-    CollectionInfo {
+    ObjectInfo {
         conn_id: String,
         namespace: String,
         name: String,
@@ -612,13 +612,14 @@ impl Sidebar {
                 conn_id,
                 namespace,
                 name,
+                kind,
                 ..
             }) => {
-                let is_mongo = self
-                    .app
-                    .read(cx)
-                    .connection(conn_id)
-                    .is_some_and(|config| config.kind == DbKind::Mongodb);
+                let info_label = match kind {
+                    ObjectKind::Collection => "Indexes and Collection Information",
+                    ObjectKind::Table => "Columns and Table Information",
+                    ObjectKind::View => "Columns and View Information",
+                };
                 menu.item(item(
                     "Open",
                     SidebarEvent::OpenObject {
@@ -627,16 +628,14 @@ impl Sidebar {
                         name: name.clone(),
                     },
                 ))
-                .when(is_mongo, |menu| {
-                    menu.item(item(
-                        "Indexes and Collection Information",
-                        SidebarEvent::CollectionInfo {
-                            conn_id: conn_id.clone(),
-                            namespace: namespace.clone(),
-                            name: name.clone(),
-                        },
-                    ))
-                })
+                .item(item(
+                    info_label,
+                    SidebarEvent::ObjectInfo {
+                        conn_id: conn_id.clone(),
+                        namespace: namespace.clone(),
+                        name: name.clone(),
+                    },
+                ))
                 .item(copy_name)
             }
             _ => menu,

@@ -36,6 +36,7 @@ use crate::db::mongo_shell::{
 };
 use crate::db::postgres::browse_sql;
 use crate::db::shell_json::parse_document;
+use crate::db::sql_scan::{TableName, table_at};
 use crate::db::{self, DbError, FindRequest, QueryOutput, Session};
 use crate::model::{DbKind, database_in_uri};
 use crate::prefs::{PreviewSide, ResultView};
@@ -58,8 +59,13 @@ pub enum TabTarget {
     Object { namespace: String, name: String },
 }
 
+pub enum InfoTarget {
+    Collection { database: String, collection: String },
+    Table { schema: Option<String>, name: String },
+}
+
 pub enum QueryTabEvent {
-    CollectionInfo { database: String, collection: String },
+    Info(InfoTarget),
 }
 
 struct MongoInputs {
@@ -572,16 +578,44 @@ impl QueryTab {
         found.filter(|(database, _)| !database.is_empty())
     }
 
-    fn show_collection_info(&mut self, cx: &mut Context<Self>) {
-        match self.collection_target(cx) {
-            Some((database, collection)) => cx.emit(QueryTabEvent::CollectionInfo {
+    fn table_target(&self, cx: &App) -> Option<TableName> {
+        let Mode::Sql { editor } = &self.mode else {
+            return None;
+        };
+        let editor = editor.read(cx);
+        let selected = editor.selected_value();
+        if selected.trim().is_empty() {
+            table_at(&editor.value(), editor.cursor())
+        } else {
+            table_at(&selected, 0)
+        }
+    }
+
+    pub fn info_target(&self, cx: &App) -> Option<InfoTarget> {
+        if self.is_mongo() {
+            let (database, collection) = self.collection_target(cx)?;
+            return Some(InfoTarget::Collection {
                 database,
                 collection,
-            }),
+            });
+        }
+        let table = self.table_target(cx)?;
+        Some(InfoTarget::Table {
+            schema: table.schema,
+            name: table.name,
+        })
+    }
+
+    fn show_info(&mut self, cx: &mut Context<Self>) {
+        match self.info_target(cx) {
+            Some(target) => cx.emit(QueryTabEvent::Info(target)),
             None => {
-                self.app.update(cx, |app, cx| {
-                    app.notice("Enter a collection first, or select one in the sidebar.", true, cx)
-                });
+                let text = if self.is_mongo() {
+                    "Enter a collection first, or select one in the sidebar."
+                } else {
+                    "Enter a statement with a table first, or select a table in the sidebar."
+                };
+                self.app.update(cx, |app, cx| app.notice(text, true, cx));
             }
         }
     }
@@ -1404,22 +1438,21 @@ impl QueryTab {
         }
     }
 
+    fn render_info_button(&self, tooltip: &'static str, cx: &mut Context<Self>) -> Button {
+        Button::new("object-info")
+            .ghost()
+            .small()
+            .icon(Lucide::Info)
+            .tooltip(format!("{tooltip}{}", self.hint("collection_info", cx)))
+            .on_click(cx.listener(|this, _, _, cx| this.show_info(cx)))
+    }
+
     fn render_mongo_buttons(&self, uses_fields: bool, cx: &mut Context<Self>) -> AnyElement {
         let fields_action = if uses_fields { "Hide" } else { "Show" };
         h_flex()
             .gap_1()
             .flex_shrink_0()
-            .child(
-                Button::new("collection-info")
-                    .ghost()
-                    .small()
-                    .icon(Lucide::Info)
-                    .tooltip(format!(
-                        "Show the indexes and the collection information{}",
-                        self.hint("collection_info", cx)
-                    ))
-                    .on_click(cx.listener(|this, _, _, cx| this.show_collection_info(cx))),
-            )
+            .child(self.render_info_button("Show the indexes and the collection information", cx))
             .child(
                 Button::new("filter-bar")
                     .ghost()
@@ -1475,7 +1508,8 @@ impl QueryTab {
         let Mode::Mongo(inputs) = &self.mode else {
             return Self::render_bar(cx)
                 .child(self.render_run_button(cx))
-                .child(hint("Select text to run only the selection."));
+                .child(hint("Select text to run only the selection."))
+                .child(self.render_info_button("Show the columns, the indexes, and the table information", cx));
         };
         let (target, text) = if inputs.uses_fields {
             (

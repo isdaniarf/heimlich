@@ -167,7 +167,7 @@ pub const COMMANDS: &[Command] = &[
     command!(
         "collection_info",
         "Connection",
-        "Show the collection information",
+        "Show the collection or table information",
         &["cmd-i"],
         EVERYWHERE,
         ShowCollectionInfo
@@ -369,7 +369,7 @@ fn menus() -> Vec<Menu> {
         menu(
             "Connection",
             vec![
-                MenuItem::action("Collection Information", ShowCollectionInfo),
+                MenuItem::action("Collection or Table Information", ShowCollectionInfo),
                 MenuItem::separator(),
                 MenuItem::action("Refresh Schema", RefreshConnection),
                 MenuItem::action("Disconnect", DisconnectConnection),

@@ -3,6 +3,7 @@ pub mod mongo;
 pub mod mongo_shell;
 pub mod postgres;
 pub mod shell_json;
+pub mod sql_scan;
 
 use std::future::Future;
 use std::sync::OnceLock;
@@ -189,6 +190,20 @@ impl Session {
 
     pub async fn update_row(&self, sql: &str) -> Result<Option<Vec<Option<String>>>, DbError> {
         self.as_postgres()?.update_row(sql).await
+    }
+
+    pub async fn table_details(
+        &self,
+        schema: Option<&str>,
+        name: &str,
+    ) -> Result<postgres::TableDetails, DbError> {
+        let session = self.as_postgres()?;
+        with_timeout(
+            METADATA_TIMEOUT,
+            "The table information load",
+            session.table_details(schema, name),
+        )
+        .await
     }
 
     pub fn as_postgres(&self) -> Result<&postgres::PgSession, DbError> {

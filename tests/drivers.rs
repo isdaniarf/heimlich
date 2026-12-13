@@ -4,7 +4,7 @@ use std::time::Duration;
 use heimlich::db::edit::{document_update, row_update, single_table};
 use heimlich::db::mongo::Page;
 use heimlich::db::mongo_shell::parse_script;
-use heimlich::db::postgres::browse_sql;
+use heimlich::db::postgres::{RelationKind, browse_sql, index_keys, table_index_properties};
 use heimlich::db::shell_json::parse_document;
 use heimlich::db::{FindRequest, ObjectKind, Session, runtime};
 use heimlich::model::{DbKind, strip_password, with_password};
@@ -703,6 +703,165 @@ fn postgres_session_reads_the_catalog_and_result_sets_from_a_protocol_stub() {
         assert!(!error.connection_lost, "{error}");
         assert!(error.message.contains("syntax error"), "{error}");
         assert_eq!(session.run_sql("SELECT 1").await.unwrap().summary, "1 row");
+    });
+}
+
+#[test]
+fn postgres_session_reads_the_table_information_from_a_protocol_stub() {
+    runtime().block_on(async {
+        let (uri, _server) = start_fake_postgres().await;
+        let session = Session::connect(DbKind::Postgres, &uri).await.unwrap();
+
+        let orders = session.table_details(Some("public"), "orders").await.unwrap();
+        assert_eq!((orders.schema.as_str(), orders.name.as_str()), ("public", "orders"));
+        assert_eq!(orders.kind, RelationKind::Table);
+        assert_eq!(orders.comment.as_deref(), Some("The orders of the shop"));
+        assert_eq!(orders.rows, Some(25));
+        assert_eq!((orders.table_size, orders.index_size, orders.total_size), (Some(16_384), Some(49_152), Some(65_536)));
+        assert_eq!(orders.definition, None);
+        let names: Vec<&str> = orders.columns.iter().map(|column| column.name.as_str()).collect();
+        assert_eq!(names, ["id", "order_no", "status", "total", "total_cents", "note"]);
+        let id = &orders.columns[0];
+        assert!(id.not_null && id.identity && id.primary_key && !id.generated);
+        assert_eq!(orders.columns[2].default.as_deref(), Some("'OPEN'::text"));
+        assert_eq!(orders.columns[3].data_type, "numeric(12,2)");
+        assert!(orders.columns[4].generated && !orders.columns[4].not_null);
+        assert_eq!(orders.columns[5].comment.as_deref(), Some("A free text note"));
+        assert_eq!(orders.indexes.len(), 3);
+        assert_eq!(table_index_properties(&orders.indexes[0]), ["primary key"]);
+        assert_eq!(table_index_properties(&orders.indexes[1]), ["hash", "partial"]);
+        assert_eq!(index_keys(&orders.indexes[1].definition), "(status) WHERE (status = 'OPEN'::text)");
+        assert_eq!((orders.indexes[0].size, orders.indexes[0].scans), (Some(16_384), Some(1_240)));
+        assert_eq!(orders.constraints.len(), 4);
+        assert_eq!(orders.constraints[3].definition, "CHECK (total >= 0::numeric)");
+        assert!(orders.references.is_empty());
+
+        let customers = session.table_details(None, "customers").await.unwrap();
+        assert_eq!(customers.rows, None);
+        assert_eq!(customers.references.len(), 1);
+        assert_eq!(customers.references[0].table, "orders");
+
+        let view = session.table_details(Some("public"), "order_totals").await.unwrap();
+        assert_eq!(view.kind, RelationKind::View);
+        assert_eq!((view.rows, view.table_size, view.total_size), (None, None, None));
+        assert!(view.definition.as_deref().is_some_and(|text| text.contains("GROUP BY status")));
+        assert_eq!(view.columns.len(), 2);
+        assert!(view.indexes.is_empty() && view.constraints.is_empty());
+
+        let error = session.table_details(Some("public"), "missing").await.unwrap_err();
+        assert!(!error.connection_lost, "{error}");
+        assert!(error.message.contains("public.missing"), "{error}");
+        session.ping().await.unwrap();
+    });
+}
+
+#[test]
+fn postgres_session_reads_the_table_information() {
+    let Some(uri) = postgres_uri() else { return };
+    runtime().block_on(async {
+        let session = Session::connect(DbKind::Postgres, &uri).await.unwrap();
+        session
+            .run_sql(
+                "DROP SCHEMA IF EXISTS heimlich_test_info CASCADE; \
+                 CREATE SCHEMA heimlich_test_info; \
+                 CREATE TABLE heimlich_test_info.customers (id int PRIMARY KEY, name text NOT NULL); \
+                 CREATE TABLE heimlich_test_info.orders ( \
+                   id int GENERATED ALWAYS AS IDENTITY PRIMARY KEY, \
+                   customer_id int NOT NULL REFERENCES heimlich_test_info.customers (id), \
+                   status text NOT NULL DEFAULT 'OPEN', \
+                   total numeric(12, 2) CHECK (total >= 0), \
+                   total_cents bigint GENERATED ALWAYS AS ((total * 100)::bigint) STORED, \
+                   note text, \
+                   UNIQUE (customer_id, status)); \
+                 COMMENT ON TABLE heimlich_test_info.orders IS 'Customer orders'; \
+                 COMMENT ON COLUMN heimlich_test_info.orders.note IS 'A free text note'; \
+                 CREATE INDEX orders_open ON heimlich_test_info.orders USING hash (status) WHERE status = 'OPEN'; \
+                 CREATE VIEW heimlich_test_info.paid AS \
+                   SELECT id, total FROM heimlich_test_info.orders WHERE status = 'PAID'; \
+                 INSERT INTO heimlich_test_info.customers VALUES (1, 'Ana'); \
+                 INSERT INTO heimlich_test_info.orders (customer_id, status, total) VALUES (1, 'OPEN', 12.5); \
+                 ANALYZE heimlich_test_info.orders;",
+            )
+            .await
+            .unwrap();
+
+        let orders = session.table_details(Some("heimlich_test_info"), "orders").await.unwrap();
+        assert_eq!((orders.schema.as_str(), orders.name.as_str()), ("heimlich_test_info", "orders"));
+        assert_eq!(orders.kind, RelationKind::Table);
+        assert_eq!(orders.comment.as_deref(), Some("Customer orders"));
+        assert_eq!(orders.rows, Some(1));
+        assert!(orders.table_size.is_some_and(|size| size > 0), "{:?}", orders.table_size);
+        assert!(orders.index_size.is_some_and(|size| size > 0), "{:?}", orders.index_size);
+        assert_eq!(
+            orders.total_size,
+            Some(orders.table_size.unwrap() + orders.index_size.unwrap())
+        );
+        let names: Vec<&str> = orders.columns.iter().map(|column| column.name.as_str()).collect();
+        assert_eq!(names, ["id", "customer_id", "status", "total", "total_cents", "note"]);
+        let column = |name: &str| orders.columns.iter().find(|column| column.name == name).unwrap();
+        let id = column("id");
+        assert_eq!(id.data_type, "integer");
+        assert!(id.identity && id.primary_key && id.not_null && !id.generated);
+        assert_eq!(id.default, None);
+        assert!(column("customer_id").not_null && !column("customer_id").primary_key);
+        assert_eq!(column("status").default.as_deref(), Some("'OPEN'::text"));
+        assert_eq!(column("total").data_type, "numeric(12,2)");
+        assert!(!column("total").not_null);
+        let cents = column("total_cents");
+        assert!(cents.generated && !cents.identity);
+        assert!(cents.default.as_deref().is_some_and(|text| text.contains("100")), "{:?}", cents.default);
+        assert_eq!(column("note").comment.as_deref(), Some("A free text note"));
+        assert_eq!(column("status").comment, None);
+
+        let index_names: Vec<&str> = orders.indexes.iter().map(|index| index.name.as_str()).collect();
+        assert_eq!(index_names, ["orders_pkey", "orders_customer_id_status_key", "orders_open"]);
+        assert_eq!(table_index_properties(&orders.indexes[0]), ["primary key"]);
+        assert_eq!(index_keys(&orders.indexes[0].definition), "(id)");
+        assert_eq!(table_index_properties(&orders.indexes[1]), ["unique"]);
+        assert_eq!(index_keys(&orders.indexes[1].definition), "(customer_id, status)");
+        assert_eq!(table_index_properties(&orders.indexes[2]), ["hash", "partial"]);
+        assert_eq!(index_keys(&orders.indexes[2].definition), "(status) WHERE (status = 'OPEN'::text)");
+        assert!(orders.indexes.iter().all(|index| index.size.is_some() && index.scans.is_some()));
+
+        let definitions: Vec<&str> = orders
+            .constraints
+            .iter()
+            .map(|constraint| constraint.definition.as_str())
+            .collect();
+        assert_eq!(definitions.len(), 4, "{definitions:?}");
+        assert_eq!(definitions[0], "PRIMARY KEY (id)");
+        assert_eq!(definitions[1], "UNIQUE (customer_id, status)");
+        assert_eq!(definitions[2], "FOREIGN KEY (customer_id) REFERENCES heimlich_test_info.customers(id)");
+        assert!(definitions[3].starts_with("CHECK (total >= 0"), "{definitions:?}");
+        assert!(orders.references.is_empty());
+        assert_eq!(orders.definition, None);
+
+        let customers = session.table_details(Some("heimlich_test_info"), "customers").await.unwrap();
+        assert_eq!(customers.references.len(), 1);
+        assert_eq!(customers.references[0].name, "orders_customer_id_fkey");
+        assert_eq!(customers.references[0].table, "heimlich_test_info.orders");
+        assert!(customers.references[0].definition.starts_with("FOREIGN KEY (customer_id) REFERENCES"));
+
+        let view = session.table_details(Some("heimlich_test_info"), "paid").await.unwrap();
+        assert_eq!(view.kind, RelationKind::View);
+        assert_eq!((view.rows, view.table_size, view.index_size, view.total_size), (None, None, None, None));
+        assert!(view.definition.as_deref().is_some_and(|text| text.contains("'PAID'")), "{:?}", view.definition);
+        let names: Vec<&str> = view.columns.iter().map(|column| column.name.as_str()).collect();
+        assert_eq!(names, ["id", "total"]);
+        assert!(view.indexes.is_empty() && view.constraints.is_empty() && view.references.is_empty());
+
+        let catalog = session.table_details(None, "pg_class").await.unwrap();
+        assert_eq!((catalog.schema.as_str(), catalog.name.as_str()), ("pg_catalog", "pg_class"));
+        assert!(catalog.columns.iter().any(|column| column.name == "relname"));
+
+        let error = session.table_details(None, "orders").await.unwrap_err();
+        assert!(!error.connection_lost, "{error}");
+        assert!(error.message.contains("orders"), "{error}");
+        let error = session.table_details(Some("heimlich_test_info"), "missing").await.unwrap_err();
+        assert!(error.message.contains("heimlich_test_info.missing"), "{error}");
+        session.ping().await.unwrap();
+
+        session.run_sql("DROP SCHEMA heimlich_test_info CASCADE").await.unwrap();
     });
 }
 

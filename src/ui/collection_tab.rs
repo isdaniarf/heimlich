@@ -112,6 +112,54 @@ pub fn index_properties(spec: &Document) -> Vec<String> {
     properties
 }
 
+pub fn stat_tile(label: &'static str, value: Option<String>, cx: &App) -> gpui_kit::Div {
+    v_flex()
+        .px_3()
+        .py_2()
+        .min_w(px(132.))
+        .rounded(cx.theme().radius)
+        .border_1()
+        .border_color(cx.theme().border)
+        .child(
+            div()
+                .text_xs()
+                .text_color(cx.theme().muted_foreground)
+                .child(label),
+        )
+        .child(div().text_base().child(value.unwrap_or_else(|| "—".into())))
+}
+
+pub fn property_tag(text: impl Into<SharedString>, cx: &App) -> gpui_kit::Div {
+    div()
+        .px_1p5()
+        .rounded(cx.theme().radius)
+        .border_1()
+        .border_color(cx.theme().border)
+        .text_xs()
+        .text_color(cx.theme().muted_foreground)
+        .child(text.into())
+}
+
+pub fn section_title(title: &'static str, note: Option<&'static str>, cx: &App) -> gpui_kit::Div {
+    h_flex()
+        .gap_3()
+        .items_end()
+        .child(
+            div()
+                .text_sm()
+                .font_weight(gpui_kit::FontWeight::SEMIBOLD)
+                .child(title),
+        )
+        .children(note.map(|note| {
+            div()
+                .flex_1()
+                .min_w_0()
+                .text_xs()
+                .text_color(cx.theme().muted_foreground)
+                .child(note)
+        }))
+}
+
 fn pick(options: &[&'static str], value: Option<&str>) -> &'static str {
     value
         .and_then(|value| options.iter().find(|option| **option == value))
@@ -388,22 +436,7 @@ impl CollectionTab {
     }
 
     fn render_stats(&self, details: &CollectionDetails, cx: &App) -> AnyElement {
-        let stat = |label: &'static str, value: Option<String>| {
-            v_flex()
-                .px_3()
-                .py_2()
-                .min_w(px(132.))
-                .rounded(cx.theme().radius)
-                .border_1()
-                .border_color(cx.theme().border)
-                .child(
-                    div()
-                        .text_xs()
-                        .text_color(cx.theme().muted_foreground)
-                        .child(label),
-                )
-                .child(div().text_base().child(value.unwrap_or_else(|| "—".into())))
-        };
+        let stat = |label: &'static str, value: Option<String>| stat_tile(label, value, cx);
         let stats = &details.stats;
         let count = |name: &str| number(stats.get(name)).map(format_count);
         let bytes = |name: &str| number(stats.get(name)).map(format_bytes);
@@ -428,16 +461,10 @@ impl CollectionTab {
             .get_document("key")
             .map(keys_label)
             .unwrap_or_default();
-        let tag = |text: String| {
-            div()
-                .px_1p5()
-                .rounded(cx.theme().radius)
-                .border_1()
-                .border_color(cx.theme().border)
-                .text_xs()
-                .text_color(muted)
-                .child(text)
-        };
+        let tags: Vec<gpui_kit::Div> = index_properties(&index.spec)
+            .into_iter()
+            .map(|text| property_tag(text, cx))
+            .collect();
         let name = index.name.clone();
         let edited = index.clone();
         let hide_name = index.name.clone();
@@ -473,7 +500,7 @@ impl CollectionTab {
                     .flex_shrink_0()
                     .gap_1()
                     .flex_wrap()
-                    .children(index_properties(&index.spec).into_iter().map(tag)),
+                    .children(tags),
             )
             .child(
                 div()
@@ -646,33 +673,13 @@ impl CollectionTab {
             .into_any_element()
     }
 
-    fn render_section(title: &'static str, note: Option<&'static str>, cx: &App) -> gpui_kit::Div {
-        h_flex()
-            .gap_3()
-            .items_end()
-            .child(
-                div()
-                    .text_sm()
-                    .font_weight(gpui_kit::FontWeight::SEMIBOLD)
-                    .child(title),
-            )
-            .children(note.map(|note| {
-                div()
-                    .flex_1()
-                    .min_w_0()
-                    .text_xs()
-                    .text_color(cx.theme().muted_foreground)
-                    .child(note)
-            }))
-    }
-
     fn render_details(&self, details: &CollectionDetails, cx: &mut Context<Self>) -> Vec<AnyElement> {
         let mut sections = Vec::new();
         let options = other_options(&details.options);
         let options_block = (!options.is_empty()).then(|| {
             v_flex()
                 .gap_2()
-                .child(Self::render_section("Options", None, cx))
+                .child(section_title("Options", None, cx))
                 .child(
                     div()
                         .p_3()
@@ -702,7 +709,7 @@ impl CollectionTab {
             v_flex()
                 .gap_2()
                 .child(
-                    Self::render_section(
+                    section_title(
                         "Indexes",
                         Some("The Uses column shows the operations since the last server start."),
                         cx,
@@ -725,7 +732,7 @@ impl CollectionTab {
         sections.push(
             v_flex()
                 .gap_2()
-                .child(Self::render_section(
+                .child(section_title(
                     "Validation",
                     Some("MongoDB checks each insert and each update against these rules."),
                     cx,
