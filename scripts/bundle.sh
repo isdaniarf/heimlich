@@ -12,6 +12,7 @@ RUSTFLAGS="${RUSTFLAGS:-} --remap-path-prefix=$HOME=~" cargo build --release
 rm -rf "$app"
 mkdir -p "$app/Contents/MacOS" "$app/Contents/Resources"
 cp "$root/target/release/heimlich" "$app/Contents/MacOS/Heimlich"
+cp "$root/assets/Heimlich.icns" "$app/Contents/Resources/Heimlich.icns"
 
 cat > "$app/Contents/Info.plist" <<PLIST
 <?xml version="1.0" encoding="UTF-8"?>
@@ -25,6 +26,8 @@ cat > "$app/Contents/Info.plist" <<PLIST
     <key>CFBundleIdentifier</key>
     <string>dev.fithrantyo.heimlich</string>
     <key>CFBundleExecutable</key>
+    <string>Heimlich</string>
+    <key>CFBundleIconFile</key>
     <string>Heimlich</string>
     <key>CFBundlePackageType</key>
     <string>APPL</string>

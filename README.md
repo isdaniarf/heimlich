@@ -1,3 +1,10 @@
+<p align="center">
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="docs/banner-dark.png">
+    <img src="docs/banner-light.png" width="1280" alt="The Heimlich logo with the text: A native, fast, minimalist database client for macOS.">
+  </picture>
+</p>
+
 # Heimlich
 
 Heimlich is a minimalist macOS database client for MongoDB and PostgreSQL. It uses Rust and GPUI.
@@ -71,6 +78,14 @@ open dist.noindex/Heimlich.app
 ```
 
 The script gives the bundle an ad hoc signature. macOS asks for Keychain permission again after each new build. See [Keychain permission](#keychain-permission). The folder name ends in `.noindex`, so Spotlight does not show the build as a second Heimlich app.
+
+The bundle uses the app icon `assets/Heimlich.icns`. The SVG files in `assets` are the source of the icon. If you change an SVG file, make the icon again:
+
+```sh
+./scripts/icon.sh
+```
+
+The icon script needs `rsvg-convert`. Install it with `brew install librsvg`.
 
 ## Connections
 
