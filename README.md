@@ -169,6 +169,17 @@ Click a row in a result table to see the row as JSON in the preview pane.
 - The second button closes the pane. The pane stays closed until you click a row.
 - A MongoDB result selects its first document and shows its preview. A PostgreSQL result selects no row.
 
+### Pane sizes
+
+- Drag the line below the query editor to change the height of the editor.
+- Drag the line between the table and the preview pane to change the size of the pane.
+- All tabs use the same sizes. A size stays the same when you go to a different tab.
+- The size of the preview pane also stays the same when you close the pane and open it again.
+- The SQL editor and the MongoDB free text editor each have their own height.
+- The preview pane has one width for the right side and one height for the bottom side.
+- When you change the window size, each pane keeps its proportion.
+- Heimlich does not save the sizes. A new start of Heimlich uses the default sizes.
+
 ### Selection and copy
 
 - Click a row to select it.

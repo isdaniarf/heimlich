@@ -38,7 +38,7 @@ use crate::ui::collection_tab::{CollectionTab, CollectionTabEvent};
 use crate::ui::connection_form::ConnectionForm;
 use crate::ui::connection_picker::ConnectionPicker;
 use crate::ui::folder_dialog::{MoveToFolder, RenameFolder};
-use crate::ui::query_tab::{InfoTarget, QueryTab, QueryTabEvent, TabTarget};
+use crate::ui::query_tab::{InfoTarget, PaneSizes, QueryTab, QueryTabEvent, TabTarget};
 use crate::ui::quick_open::{QuickOpen, Target};
 use crate::ui::settings_tab::SettingsTab;
 use crate::ui::sidebar::{Sidebar, SidebarEvent};
@@ -107,6 +107,7 @@ struct TabEntry {
 pub struct Workspace {
     app: Entity<AppState>,
     sidebar: Entity<Sidebar>,
+    panes: PaneSizes,
     tabs: Vec<TabEntry>,
     active: usize,
     next_tab_id: usize,
@@ -154,6 +155,7 @@ impl Workspace {
         let mut this = Self {
             app,
             sidebar,
+            panes: PaneSizes::new(cx),
             tabs: Vec::new(),
             active: 0,
             next_tab_id: 0,
@@ -311,7 +313,8 @@ impl Workspace {
         };
         let app = self.app.clone();
         let conn_id = conn_id.to_string();
-        let view = cx.new(|cx| QueryTab::new(app, conn_id, kind, target, window, cx));
+        let panes = self.panes.clone();
+        let view = cx.new(|cx| QueryTab::new(app, conn_id, kind, target, panes, window, cx));
         let subscriptions = vec![
             cx.observe(&view, |_, _, cx| cx.notify()),
             cx.subscribe_in(&view, window, Self::on_query_tab_event),

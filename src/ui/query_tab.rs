@@ -7,7 +7,7 @@ use gpui_kit::base::TextSelection;
 use gpui_kit::base::actions::{SelectDown, SelectUp};
 use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::component::input::{Editor, EditorState, Input, InputEvent, InputState};
-use gpui_kit::component::resizable::{h_resizable, resizable_panel, v_resizable};
+use gpui_kit::component::resizable::{ResizableState, h_resizable, resizable_panel, v_resizable};
 use gpui_kit::component::spinner::Spinner;
 use gpui_kit::component::table::{DataTable, TableEvent, TableState};
 use gpui_kit::component::{
@@ -138,9 +138,39 @@ enum Run {
     Failed(SharedString),
 }
 
+#[derive(Clone)]
+pub struct PaneSizes {
+    sql_editor: Entity<ResizableState>,
+    shell_editor: Entity<ResizableState>,
+    preview_right: Entity<ResizableState>,
+    preview_bottom: Entity<ResizableState>,
+}
+
+impl PaneSizes {
+    pub fn new(cx: &mut App) -> Self {
+        let mut split = || cx.new(|_| ResizableState::default());
+        Self {
+            sql_editor: split(),
+            shell_editor: split(),
+            preview_right: split(),
+            preview_bottom: split(),
+        }
+    }
+
+    fn splits(&self) -> [&Entity<ResizableState>; 4] {
+        [
+            &self.sql_editor,
+            &self.shell_editor,
+            &self.preview_right,
+            &self.preview_bottom,
+        ]
+    }
+}
+
 pub struct QueryTab {
     app: Entity<AppState>,
     conn_id: String,
+    panes: PaneSizes,
     mode: Mode,
     table: Entity<TableState<ResultDelegate>>,
     tree: Entity<DocTree>,
@@ -304,10 +334,14 @@ impl QueryTab {
         conn_id: String,
         kind: DbKind,
         target: TabTarget,
+        panes: PaneSizes,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Self {
         let mut subscriptions = Vec::new();
+        for split in panes.splits() {
+            subscriptions.push(cx.observe(split, |_, _, cx| cx.notify()));
+        }
         let edit = cx.new(|_| EditState::default());
         subscriptions.push(cx.subscribe_in(&edit, window, Self::on_edit_event));
         subscriptions.push(cx.observe(&edit, |this, _, cx| {
@@ -435,6 +469,7 @@ impl QueryTab {
         Self {
             app,
             conn_id,
+            panes,
             mode,
             table,
             tree,
@@ -1555,7 +1590,7 @@ impl QueryTab {
     }
 
     fn render_query(&self, cx: &mut Context<Self>) -> AnyElement {
-        let (editor, height) = match &self.mode {
+        let (editor, height, split) = match &self.mode {
             Mode::Mongo(inputs) if inputs.uses_fields => {
                 return v_flex()
                     .size_full()
@@ -1564,8 +1599,8 @@ impl QueryTab {
                     .child(div().flex_1().min_h_0().child(self.render_results(cx)))
                     .into_any_element();
             }
-            Mode::Mongo(inputs) => (&inputs.shell, SHELL_EDITOR_HEIGHT),
-            Mode::Sql { editor } => (editor, SQL_EDITOR_HEIGHT),
+            Mode::Mongo(inputs) => (&inputs.shell, SHELL_EDITOR_HEIGHT, &self.panes.shell_editor),
+            Mode::Sql { editor } => (editor, SQL_EDITOR_HEIGHT, &self.panes.sql_editor),
         };
         let input = v_flex().size_full().child(self.render_query_bar(cx)).child(
             div().flex_1().min_h_0().child(
@@ -1576,6 +1611,7 @@ impl QueryTab {
             ),
         );
         v_resizable("query-split")
+            .with_state(split)
             .child(
                 resizable_panel()
                     .size(px(height))
@@ -1788,6 +1824,7 @@ impl QueryTab {
         let table = resizable_panel().child(div().size_full().child(table));
         match side {
             PreviewSide::Right => h_resizable("results")
+                .with_state(&self.panes.preview_right)
                 .child(table)
                 .child(
                     resizable_panel()
@@ -1797,6 +1834,7 @@ impl QueryTab {
                 )
                 .into_any_element(),
             PreviewSide::Bottom => v_resizable("results-bottom")
+                .with_state(&self.panes.preview_bottom)
                 .child(table)
                 .child(
                     resizable_panel()
