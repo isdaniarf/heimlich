@@ -1,4 +1,5 @@
 pub mod edit;
+pub mod json_text;
 pub mod mongo;
 pub mod mongo_shell;
 pub mod postgres;
@@ -100,6 +101,7 @@ pub struct QueryOutput {
     pub columns: Vec<String>,
     pub rows: Vec<Vec<Option<String>>>,
     pub documents: Vec<String>,
+    pub json_columns: Vec<bool>,
     pub bson: Vec<mongodb::bson::Document>,
     pub offset: u64,
     pub summary: String,

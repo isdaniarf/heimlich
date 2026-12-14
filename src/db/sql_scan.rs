@@ -239,6 +239,22 @@ pub fn table_at(sql: &str, cursor: usize) -> Option<TableName> {
         .find_map(|index| table_in(&statements[index].0))
 }
 
+pub fn last_statement(sql: &str) -> Option<&str> {
+    let mut last = None;
+    let mut start = 0;
+    let mut end = None;
+    for (token, token_end) in scan(sql) {
+        if token == Token::Symbol(';') {
+            last = end.take().map(|end| (start, end)).or(last);
+            start = token_end;
+        } else {
+            end = Some(token_end);
+        }
+    }
+    let (start, end) = end.map(|end| (start, end)).or(last)?;
+    Some(sql[start..end].trim())
+}
+
 pub fn only_schema_of(namespaces: &[Namespace], name: &str) -> Option<String> {
     let mut schemas = namespaces.iter().filter(|namespace| {
         namespace.objects.as_ref().is_some_and(|objects| {
@@ -310,6 +326,17 @@ mod tests {
         assert_eq!(first("select now()"), None);
         assert_eq!(first("select 'open text from orders"), None);
         assert_eq!(first(""), None);
+    }
+
+    #[test]
+    fn finds_the_last_statement() {
+        assert_eq!(last_statement("select 1"), Some("select 1"));
+        assert_eq!(last_statement("  select 1 ;\n"), Some("select 1"));
+        assert_eq!(last_statement("set x = 1;\nselect * from orders;;\n-- done\n"), Some("select * from orders"));
+        assert_eq!(last_statement("select ';' as a; select $$;$$ as b"), Some("select $$;$$ as b"));
+        assert_eq!(last_statement("select 1; /* a; b */ select 'x;y'"), Some("/* a; b */ select 'x;y'"));
+        assert_eq!(last_statement(" ; -- nothing\n"), None);
+        assert_eq!(last_statement(""), None);
     }
 
     #[test]

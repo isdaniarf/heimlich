@@ -5,12 +5,17 @@ use futures::{TryStreamExt as _, pin_mut};
 use native_tls::TlsConnector;
 use postgres_native_tls::MakeTlsConnector;
 use tokio_postgres::config::SslMode;
+use tokio_postgres::types::{Kind, Type};
 use tokio_postgres::{Client, Config, SimpleQueryMessage, SimpleQueryRow};
 
 use super::edit::sql_literal;
+use super::json_text::looks_like_json;
+use super::sql_scan::last_statement;
 use super::{DbError, DbObject, Namespace, ObjectKind, QueryOutput};
 
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(8);
+const TYPE_LOOKUP_TIMEOUT: Duration = Duration::from_secs(2);
+const METADATA_SETUP: &str = "SET lock_timeout = 1000";
 const CATALOG_QUERY: &str = "SELECT n.nspname, c.relname, c.relkind \
     FROM pg_catalog.pg_namespace n \
     LEFT JOIN pg_catalog.pg_class c \
@@ -329,6 +334,7 @@ impl PgSession {
         let tls = MakeTlsConnector::new(connector);
 
         let metadata = open(&config, &tls).await?;
+        let _ = metadata.batch_execute(METADATA_SETUP).await;
         let user = open(&config, &tls).await?;
         Ok(Self {
             metadata,
@@ -427,7 +433,28 @@ impl PgSession {
             }
         }
         output.summary = summarize(has_result_set, total_rows, output.rows.len(), statements, last_count);
+        output.json_columns = self.json_columns(sql, &output).await;
         Ok(output)
+    }
+
+    async fn json_columns(&self, sql: &str, output: &QueryOutput) -> Vec<bool> {
+        if !has_json_text(&output.rows) {
+            return Vec::new();
+        }
+        let Some(statement) = last_statement(sql) else {
+            return Vec::new();
+        };
+        let lookup = tokio::time::timeout(TYPE_LOOKUP_TIMEOUT, self.metadata.prepare(statement));
+        let Ok(Ok(prepared)) = lookup.await else {
+            return Vec::new();
+        };
+        let columns = prepared.columns();
+        let same_names = columns.len() == output.columns.len()
+            && columns.iter().zip(&output.columns).all(|(column, name)| column.name() == name);
+        if !same_names {
+            return Vec::new();
+        }
+        columns.iter().map(|column| is_json_type(column.type_())).collect()
     }
 
     pub async fn primary_key(&self, table: &str) -> Result<Vec<String>, DbError> {
@@ -549,6 +576,17 @@ impl PgSession {
     pub async fn cancel(&self) {
         let token = self.user.cancel_token();
         let _ = tokio::time::timeout(Duration::from_secs(3), token.cancel_query(self.tls.clone())).await;
+    }
+}
+
+fn has_json_text(rows: &[Vec<Option<String>>]) -> bool {
+    rows.iter().flatten().flatten().any(|cell| looks_like_json(cell))
+}
+
+fn is_json_type(data_type: &Type) -> bool {
+    match data_type.kind() {
+        Kind::Domain(base) => is_json_type(base),
+        _ => *data_type == Type::JSON || *data_type == Type::JSONB,
     }
 }
 

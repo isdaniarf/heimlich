@@ -9,6 +9,10 @@ use tokio::task::JoinSet;
 const SSL_REQUEST: i32 = 80877103;
 const CANCEL_REQUEST: i32 = 80877102;
 const TEXT_TYPE: i32 = 25;
+const INT4_TYPE: i32 = 23;
+const JSON_TYPE: i32 = 114;
+const JSONB_TYPE: i32 = 3802;
+const TEXT_ARRAY_TYPE: i32 = 1009;
 const SLEEP_LIMIT: Duration = Duration::from_secs(30);
 
 const CATALOG: [(&str, Option<&str>, Option<&str>); 4] = [
@@ -24,6 +28,32 @@ const ORDER_TOTALS_OID: &str = "16403";
 const ORDER_TOTALS_DEFINITION: &str = " SELECT status,\n    sum(total) AS total\n   FROM orders\n  GROUP BY status;";
 
 type Row = &'static [Option<&'static str>];
+
+const PAYMENT_COLUMNS: [(&str, i32); 5] = [
+    ("id", INT4_TYPE),
+    ("payer", TEXT_TYPE),
+    ("primary_bill_key", JSONB_TYPE),
+    ("tags", TEXT_ARRAY_TYPE),
+    ("history", JSON_TYPE),
+];
+
+const PAYMENTS: [Row; 3] = [
+    &[
+        Some("1"),
+        Some("Ana"),
+        Some(r#"{"key": "PHONE_NUMBER", "value": "085512349999"}"#),
+        Some("{}"),
+        Some(r#"[{"at": "2026-12-01", "amount": 1500000.00}, {"at": "2026-12-02", "amount": 250.50}]"#),
+    ],
+    &[
+        Some("2"),
+        Some(r#"{"name": "Budi"}"#),
+        Some(r#"{"key": "EMAIL", "value": "budi@example.com", "verified": true, "aliases": []}"#),
+        Some("{vip,new}"),
+        None,
+    ],
+    &[Some("3"), Some("Citra"), None, None, Some("[]")],
+];
 
 fn rows(buffer: &mut Vec<u8>, columns: &[&str], rows: &[Row]) {
     row_description(buffer, columns);
@@ -180,13 +210,18 @@ fn parameter(buffer: &mut Vec<u8>, name: &str, value: &str) {
 }
 
 fn row_description(buffer: &mut Vec<u8>, columns: &[&str]) {
+    let columns: Vec<(&str, i32)> = columns.iter().map(|column| (*column, TEXT_TYPE)).collect();
+    typed_row_description(buffer, &columns);
+}
+
+fn typed_row_description(buffer: &mut Vec<u8>, columns: &[(&str, i32)]) {
     let mut body = Vec::new();
     body.extend_from_slice(&(columns.len() as i16).to_be_bytes());
-    for column in columns {
+    for (column, data_type) in columns {
         text(&mut body, column);
         body.extend_from_slice(&0i32.to_be_bytes());
         body.extend_from_slice(&0i16.to_be_bytes());
-        body.extend_from_slice(&TEXT_TYPE.to_be_bytes());
+        body.extend_from_slice(&data_type.to_be_bytes());
         body.extend_from_slice(&(-1i16).to_be_bytes());
         body.extend_from_slice(&(-1i32).to_be_bytes());
         body.extend_from_slice(&0i16.to_be_bytes());
@@ -229,6 +264,17 @@ fn ready(buffer: &mut Vec<u8>) {
     message(buffer, b'Z', b"I");
 }
 
+fn prepared_columns(statement: &str) -> Option<&'static [(&'static str, i32)]> {
+    let lower = statement.to_lowercase();
+    if !lower.contains("payments") || lower.contains("unprepared") {
+        None
+    } else if lower.contains("other_columns") {
+        Some(&PAYMENT_COLUMNS[..2])
+    } else {
+        Some(&PAYMENT_COLUMNS)
+    }
+}
+
 fn series_length(statement: &str) -> Option<usize> {
     let (_, rest) = statement.split_once("generate_series(1,")?;
     rest.split(')').next()?.trim().parse().ok()
@@ -261,6 +307,12 @@ async fn respond(sql: &str, cancel: &Notify) -> Reply {
                     complete(&mut buffer, "SELECT 1");
                 }
             }
+        } else if lower.contains("payments") {
+            typed_row_description(&mut buffer, &PAYMENT_COLUMNS);
+            for row in PAYMENTS {
+                data_row(&mut buffer, row);
+            }
+            complete(&mut buffer, &format!("SELECT {}", PAYMENTS.len()));
         } else if lower.contains("pg_total_relation_size") {
             relation(&mut buffer, &lower);
         } else if lower.contains("pg_attrdef") {
@@ -343,11 +395,37 @@ async fn handle(mut stream: TcpStream, cancel: Arc<Notify>) -> std::io::Result<(
     ready(&mut greeting);
     stream.write_all(&greeting).await?;
 
+    let mut prepared = None;
+    let mut failed = false;
     loop {
         let tag = stream.read_u8().await?;
         let length = stream.read_i32().await?;
         let mut body = vec![0u8; (length - 4).max(0) as usize];
         stream.read_exact(&mut body).await?;
+        let mut reply = Vec::new();
+        match tag {
+            b'P' => {
+                let statement = body.split(|byte| *byte == 0).nth(1).unwrap_or_default();
+                prepared = prepared_columns(&String::from_utf8_lossy(statement));
+                failed = prepared.is_none();
+                if failed {
+                    error(&mut reply, "0A000", "the stub cannot prepare this statement");
+                } else {
+                    message(&mut reply, b'1', &[]);
+                }
+            }
+            b'D' if !failed => {
+                message(&mut reply, b't', &0i16.to_be_bytes());
+                typed_row_description(&mut reply, prepared.unwrap_or_default());
+            }
+            b'C' if !failed => message(&mut reply, b'3', &[]),
+            b'S' => {
+                failed = false;
+                ready(&mut reply);
+            }
+            _ => {}
+        }
+        stream.write_all(&reply).await?;
         match tag {
             b'Q' => {
                 let sql = String::from_utf8_lossy(&body);

@@ -808,6 +808,7 @@ pub fn documents_to_output(documents: Vec<Document>, skip: u64) -> QueryOutput {
         columns,
         rows,
         documents: rendered,
+        json_columns: Vec::new(),
         bson: documents,
         offset: skip,
         summary,

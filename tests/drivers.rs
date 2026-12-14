@@ -707,6 +707,154 @@ fn postgres_session_reads_the_catalog_and_result_sets_from_a_protocol_stub() {
 }
 
 #[test]
+fn postgres_session_finds_the_json_columns_from_a_protocol_stub() {
+    runtime().block_on(async {
+        let (uri, _server) = start_fake_postgres().await;
+        let session = Session::connect(DbKind::Postgres, &uri).await.unwrap();
+
+        let output = session.run_sql("SELECT * FROM payments").await.unwrap();
+        assert_eq!(output.columns, ["id", "payer", "primary_bill_key", "tags", "history"]);
+        assert_eq!(output.rows.len(), 3);
+        assert_eq!(output.json_columns, [false, false, true, false, true]);
+
+        let output = session.run_sql("BEGIN;\nSELECT * FROM payments;\n").await.unwrap();
+        assert_eq!(output.json_columns, [false, false, true, false, true]);
+
+        let output = session.run_sql(&browse_sql("public", "orders", 200)).await.unwrap();
+        assert!(output.json_columns.is_empty());
+
+        let output = session.run_sql("SELECT * FROM payments WHERE unprepared").await.unwrap();
+        assert_eq!(output.rows.len(), 3);
+        assert!(output.json_columns.is_empty());
+
+        let output = session.run_sql("SELECT * FROM payments WHERE other_columns").await.unwrap();
+        assert_eq!(output.rows.len(), 3);
+        assert!(output.json_columns.is_empty());
+
+        session.ping().await.unwrap();
+        assert_eq!(session.namespaces().await.unwrap().len(), 2);
+        let output = session.run_sql("SELECT * FROM payments").await.unwrap();
+        assert_eq!(output.json_columns, [false, false, true, false, true]);
+    });
+}
+
+#[test]
+fn postgres_session_finds_the_json_columns() {
+    let Some(uri) = postgres_uri() else { return };
+    runtime().block_on(async {
+        let session = Session::connect(DbKind::Postgres, &uri).await.unwrap();
+        session
+            .run_sql(
+                "DROP SCHEMA IF EXISTS heimlich_test_json CASCADE; \
+                 CREATE SCHEMA heimlich_test_json; \
+                 CREATE DOMAIN heimlich_test_json.settings AS jsonb; \
+                 CREATE TYPE heimlich_test_json.mood AS ENUM ('ok', 'bad'); \
+                 CREATE TABLE heimlich_test_json.payments ( \
+                   id int PRIMARY KEY, \
+                   payer text, \
+                   bill_key jsonb, \
+                   raw json, \
+                   tags text[], \
+                   settings heimlich_test_json.settings, \
+                   parts jsonb[], \
+                   mood heimlich_test_json.mood); \
+                 INSERT INTO heimlich_test_json.payments VALUES \
+                   (1, '{\"name\": \"Ana\"}', '{\"key\": \"PHONE_NUMBER\", \"value\": \"085512349999\"}', \
+                    '{\"a\":1,  \"b\":[1.50]}', '{}', '{\"dark\": true}', ARRAY['{\"a\": 1}'::jsonb], 'ok'), \
+                   (2, 'Budi', NULL, NULL, '{vip}', NULL, NULL, 'bad');",
+            )
+            .await
+            .unwrap();
+
+        let output = session
+            .run_sql("SELECT * FROM heimlich_test_json.payments ORDER BY id")
+            .await
+            .unwrap();
+        assert_eq!(output.json_columns, [false, false, true, true, false, true, false, false]);
+        assert_eq!(
+            output.rows[0][2].as_deref(),
+            Some(r#"{"key": "PHONE_NUMBER", "value": "085512349999"}"#)
+        );
+        assert_eq!(output.rows[0][3].as_deref(), Some(r#"{"a":1,  "b":[1.50]}"#));
+
+        let output = session
+            .run_sql(
+                "SELECT id, bill_key -> 'key' AS key, bill_key ->> 'key' AS key_text, to_jsonb(payer) AS payer \
+                 FROM heimlich_test_json.payments WHERE id = 1",
+            )
+            .await
+            .unwrap();
+        assert_eq!(output.rows[0][1].as_deref(), Some(r#""PHONE_NUMBER""#));
+        assert_eq!(output.json_columns, [false, true, false, true]);
+
+        let output = session
+            .run_sql("SELECT 1 AS n;\nSELECT bill_key FROM heimlich_test_json.payments WHERE id = 1; -- done")
+            .await
+            .unwrap();
+        assert_eq!(output.json_columns, [true]);
+
+        let output = session
+            .run_sql("SELECT id, bill_key, tags FROM heimlich_test_json.payments WHERE id = 2")
+            .await
+            .unwrap();
+        assert!(output.json_columns.is_empty());
+
+        let output = session
+            .run_sql("SELECT id, payer, tags FROM heimlich_test_json.payments WHERE id = 1")
+            .await
+            .unwrap();
+        assert_eq!(output.json_columns, [false, false, false]);
+
+        let output = session
+            .run_sql(
+                "UPDATE heimlich_test_json.payments SET id = id + 10 WHERE id = 1 RETURNING id, bill_key",
+            )
+            .await
+            .unwrap();
+        assert_eq!(output.rows[0][0].as_deref(), Some("11"));
+        assert_eq!(output.json_columns, [false, true]);
+        let output = session
+            .run_sql("SELECT id FROM heimlich_test_json.payments ORDER BY id")
+            .await
+            .unwrap();
+        assert_eq!(output.rows, [[Some("2".to_string())], [Some("11".to_string())]]);
+
+        session
+            .run_sql("SET search_path = heimlich_test_json")
+            .await
+            .unwrap();
+        let output = session.run_sql("SELECT bill_key FROM payments WHERE id = 11").await.unwrap();
+        assert_eq!(output.rows.len(), 1);
+        assert!(output.json_columns.is_empty());
+        session.run_sql("RESET search_path").await.unwrap();
+
+        session
+            .run_sql("BEGIN; LOCK TABLE heimlich_test_json.payments IN ACCESS EXCLUSIVE MODE")
+            .await
+            .unwrap();
+        let started = std::time::Instant::now();
+        let output = session
+            .run_sql("SELECT bill_key FROM heimlich_test_json.payments WHERE id = 11")
+            .await
+            .unwrap();
+        assert_eq!(output.rows.len(), 1);
+        assert!(output.json_columns.is_empty());
+        assert!(started.elapsed() < Duration::from_secs(3), "{:?}", started.elapsed());
+        session.ping().await.unwrap();
+        assert_eq!(session.run_sql("SELECT 1").await.unwrap().summary, "1 row");
+        session.run_sql("ROLLBACK").await.unwrap();
+
+        let output = session
+            .run_sql("SELECT bill_key FROM heimlich_test_json.payments WHERE id = 11")
+            .await
+            .unwrap();
+        assert_eq!(output.json_columns, [true]);
+
+        session.run_sql("DROP SCHEMA heimlich_test_json CASCADE").await.unwrap();
+    });
+}
+
+#[test]
 fn postgres_session_reads_the_table_information_from_a_protocol_stub() {
     runtime().block_on(async {
         let (uri, _server) = start_fake_postgres().await;

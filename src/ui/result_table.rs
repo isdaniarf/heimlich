@@ -14,6 +14,7 @@ use gpui_kit::{
 use mongodb::bson::Document;
 
 use crate::db::QueryOutput;
+use crate::db::json_text::{indent_valid_json, is_json, json_string};
 use crate::db::mongo::{cell_text, pretty_document};
 use crate::ui::edit::{EditState, Slot, field_editor};
 
@@ -65,6 +66,7 @@ struct Row {
 #[derive(Default)]
 pub struct ResultDelegate {
     names: Vec<SharedString>,
+    json_columns: Vec<bool>,
     columns: Vec<Column>,
     rows: Vec<Row>,
     anchor: Option<usize>,
@@ -118,6 +120,7 @@ impl ResultDelegate {
         self.anchor = None;
         self.menu_cell = None;
         self.names = output.columns.into_iter().map(SharedString::from).collect();
+        self.json_columns = output.json_columns;
         self.columns = (0..self.names.len()).map(|index| self.new_column(index)).collect();
     }
 
@@ -430,35 +433,62 @@ impl ResultDelegate {
         (widest as f32 * CHAR_WIDTH + CELL_PADDING).clamp(MIN_COLUMN_WIDTH, MAX_COLUMN_WIDTH)
     }
 
-    fn row_value(&self, row_ix: usize) -> Option<serde_json::Value> {
-        let row = self.rows.get(row_ix)?;
-        if let Some(document) = &row.document {
-            return serde_json::from_str(document).ok();
+    fn cell_json(&self, index: usize, cell: &Cell) -> String {
+        let has_json_type = self.json_columns.get(index).copied().unwrap_or(false);
+        if has_json_type && is_json(&cell.value) {
+            cell.value.to_string()
+        } else {
+            json_string(&cell.value)
         }
-        let mut object = serde_json::Map::new();
-        for (name, cell) in self.names.iter().zip(&row.cells) {
+    }
+
+    fn row_object(&self, row: &Row) -> String {
+        let mut fields: Vec<(&str, String)> = Vec::new();
+        for (index, (name, cell)) in self.names.iter().zip(&row.cells).enumerate() {
             let value = match cell {
-                Some(cell) => serde_json::Value::String(cell.value.to_string()),
-                None => serde_json::Value::Null,
+                Some(cell) => self.cell_json(index, cell),
+                None => "null".to_string(),
             };
-            object.insert(name.to_string(), value);
+            match fields.iter_mut().find(|(known, _)| *known == name.as_ref()) {
+                Some(field) => field.1 = value,
+                None => fields.push((name.as_ref(), value)),
+            }
         }
-        Some(serde_json::Value::Object(object))
+        let fields: Vec<String> = fields
+            .into_iter()
+            .map(|(name, value)| format!("{}:{value}", json_string(name)))
+            .collect();
+        format!("{{{}}}", fields.join(","))
+    }
+
+    fn document_value(&self, row_ix: usize) -> Option<serde_json::Value> {
+        serde_json::from_str(self.rows.get(row_ix)?.document.as_ref()?).ok()
     }
 
     pub fn row_json(&self, row_ix: usize) -> Option<String> {
         let row = self.rows.get(row_ix)?;
-        if let Some(document) = &row.document {
-            return Some(document.clone());
-        }
-        serde_json::to_string_pretty(&self.row_value(row_ix)?).ok()
+        Some(match &row.document {
+            Some(document) => document.clone(),
+            None => indent_valid_json(&self.row_object(row)),
+        })
     }
 
     pub fn rows_json(&self, rows: &[usize]) -> Option<String> {
+        let has_documents = rows
+            .iter()
+            .any(|row_ix| self.rows.get(*row_ix).is_some_and(|row| row.document.is_some()));
         match rows {
             [] => None,
             [row_ix] => self.row_json(*row_ix),
-            rows => json_list(rows.iter().filter_map(|row_ix| self.row_value(*row_ix)).collect()),
+            rows if has_documents => json_list(rows.iter().filter_map(|row_ix| self.document_value(*row_ix)).collect()),
+            rows => {
+                let objects: Vec<String> = rows
+                    .iter()
+                    .filter_map(|row_ix| self.rows.get(*row_ix))
+                    .map(|row| self.row_object(row))
+                    .collect();
+                Some(indent_valid_json(&format!("[{}]", objects.join(","))))
+            }
         }
     }
 
@@ -758,6 +788,72 @@ mod tests {
         assert_eq!(many[0], serde_json::json!({ "id": "1", "name": "n1" }));
         delegate.clear_marks();
         assert_eq!(delegate.rows_json(&delegate.marked_rows()), None);
+    }
+
+    #[test]
+    fn shows_a_json_column_as_json_and_the_other_columns_as_text() {
+        let mut delegate = ResultDelegate::default();
+        let bill_key = r#"{"key": "PHONE_NUMBER", "value": "085512349999"}"#;
+        delegate.set_output(QueryOutput {
+            columns: vec!["id".into(), "primary_bill_key".into(), "tags".into(), "note".into()],
+            rows: vec![
+                vec![Some("1".into()), Some(bill_key.into()), Some("{}".into()), Some(bill_key.into())],
+                vec![Some("2".into()), None, Some("[1, 2.50]".into()), Some("a \"b\"".into())],
+            ],
+            json_columns: vec![false, true, true, false],
+            ..QueryOutput::default()
+        });
+        assert_eq!(
+            delegate.row_json(0).unwrap(),
+            [
+                "{",
+                "  \"id\": \"1\",",
+                "  \"primary_bill_key\": {",
+                "    \"key\": \"PHONE_NUMBER\",",
+                "    \"value\": \"085512349999\"",
+                "  },",
+                "  \"tags\": {},",
+                "  \"note\": \"{\\\"key\\\": \\\"PHONE_NUMBER\\\", \\\"value\\\": \\\"085512349999\\\"}\"",
+                "}",
+            ]
+            .join("\n")
+        );
+        assert_eq!(
+            delegate.rows_json(&[1, 0]).unwrap().lines().take(10).collect::<Vec<_>>(),
+            [
+                "[",
+                "  {",
+                "    \"id\": \"2\",",
+                "    \"primary_bill_key\": null,",
+                "    \"tags\": [",
+                "      1,",
+                "      2.50",
+                "    ],",
+                "    \"note\": \"a \\\"b\\\"\"",
+                "  },",
+            ]
+        );
+        delegate.replace_cells(0, vec![Some("1".into()), Some("not json".into()), None, None]);
+        assert_eq!(
+            delegate.row_json(0).unwrap(),
+            "{\n  \"id\": \"1\",\n  \"primary_bill_key\": \"not json\",\n  \"tags\": null,\n  \"note\": null\n}"
+        );
+    }
+
+    #[test]
+    fn writes_a_row_with_no_json_column_like_the_pretty_printer() {
+        let mut delegate = ResultDelegate::default();
+        delegate.set_output(QueryOutput {
+            columns: vec!["id".into(), "name".into(), "id".into()],
+            rows: vec![vec![Some("1".into()), Some("line 1\nline \"2\" {x}".into()), Some("7".into())]],
+            ..QueryOutput::default()
+        });
+        let expected = serde_json::json!({ "id": "7", "name": "line 1\nline \"2\" {x}" });
+        assert_eq!(
+            delegate.row_json(0).unwrap(),
+            serde_json::to_string_pretty(&expected).unwrap()
+        );
+        assert_eq!(ResultDelegate::default().row_json(0), None);
     }
 
     #[test]

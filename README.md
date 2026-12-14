@@ -306,7 +306,17 @@ The save operation sends one `UPDATE` statement:
 - Separate statements with `;`. The tab shows the result of the last statement.
 - Press `Cmd+.` to stop a statement.
 - Click a table or a view in the tree to see its first 200 rows.
-- A result shows a maximum of 5,000 rows. All values show as text.
+- A result shows a maximum of 5,000 rows. The table shows all values as text.
+
+#### JSON values
+
+The preview pane and the copy command show a `json` value or a `jsonb` value as nested JSON. The values of all other columns show as strings.
+
+- A cell of the table shows the value as text on one line.
+- A number in a JSON value keeps its text, for example `1500000.00`.
+- A text column that contains JSON text shows as a string.
+- Heimlich reads the column types from the server on a second connection. The statement does not run a second time.
+- The second connection does not see a temporary table or a `search_path` that you set in the tab. In these conditions, a JSON value shows as a string.
 
 #### Table information
 
@@ -549,7 +559,7 @@ cargo test
 Use servers that contain no important data:
 
 - The MongoDB tests write to the databases `heimlich_test_driver`, `heimlich_test_pipeline`, `heimlich_test_edit`, and `heimlich_test_shell`.
-- The PostgreSQL tests create and drop the schemas `heimlich_test`, `heimlich_test_edit`, and `heimlich_test_info`.
+- The PostgreSQL tests create and drop the schemas `heimlich_test`, `heimlich_test_edit`, `heimlich_test_info`, and `heimlich_test_json`.
 - One PostgreSQL test terminates its own server connections.
 
 The other PostgreSQL tests use a protocol stub, `tests/support/fake_postgres.rs`. The stub needs no server.
